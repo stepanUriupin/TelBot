@@ -1,0 +1,111 @@
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+import bot
+
+
+class FakeUser:
+    id = 74001234
+    username = "test_user"
+    first_name = "Test"
+
+
+class BotStorageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.temp_path = Path(self.temp_dir.name)
+        self.original_paths = bot.DATA, bot.DB_FILE, bot.JSON_FILE
+        bot.DATA = self.temp_path
+        bot.DB_FILE = self.temp_path / "test.sqlite3"
+        bot.JSON_FILE = self.temp_path / "export.json"
+        self.store = bot.Store()
+
+    def tearDown(self):
+        bot.DATA, bot.DB_FILE, bot.JSON_FILE = self.original_paths
+        self.temp_dir.cleanup()
+
+
+    async def test_start_activity_registration_and_json_export(self):
+        await self.store.initialize()
+        first, first_time = await self.store.claim_first_start(FakeUser.id, FakeUser.username)
+        second, second_time = await self.store.claim_first_start(FakeUser.id, FakeUser.username)
+        self.assertTrue(first)
+        self.assertFalse(second)
+        self.assertEqual(first_time, second_time)
+
+        await self.store.touch_activity(
+            FakeUser.id, FakeUser.username, "последнее тестовое сообщение"
+        )
+        await self.store.register(FakeUser(), "+79990000000")
+        await self.store.record(FakeUser.id, "in", "последнее тестовое сообщение")
+
+        with closing(sqlite3.connect(bot.DB_FILE)) as db:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(users)")]
+            user = db.execute(
+                "SELECT telegram_id, phone, username FROM users"
+            ).fetchone()
+        self.assertEqual(columns, ["telegram_id", "phone", "username"])
+        self.assertEqual(user, (FakeUser.id, "+79990000000", FakeUser.username))
+
+        export = json.loads(bot.JSON_FILE.read_text(encoding="utf-8"))
+        activity = export["activity"][0]
+        self.assertEqual(activity["first_started_at"], first_time)
+        self.assertEqual(activity["last_message"], "последнее тестовое сообщение")
+        self.assertEqual(activity["username"], FakeUser.username)
+        self.assertEqual(export["users"][0]["telegram_id"], FakeUser.id)
+
+    async def test_migrates_previous_users_table(self):
+        legacy_db = self.temp_path / "legacy.sqlite3"
+        with closing(sqlite3.connect(legacy_db)) as db:
+            db.execute("""CREATE TABLE users (
+                telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT,
+                first_name TEXT, registered_at TEXT NOT NULL, last_seen TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
+                direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL,
+                FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
+            db.execute("""CREATE TABLE start_visitors (
+                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL)""")
+            db.execute(
+                "INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)",
+                (9, "+70000000000", "legacy", "Legacy",
+                 "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+            )
+            db.execute(
+                "INSERT INTO start_visitors VALUES (?, ?)",
+                (9, "2026-01-01T00:00:00+00:00"),
+            )
+            db.commit()
+
+        bot.DB_FILE = legacy_db
+        bot.JSON_FILE = self.temp_path / "legacy.json"
+        await bot.Store().initialize()
+
+        with closing(sqlite3.connect(legacy_db)) as db:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(users)")]
+            user = db.execute(
+                "SELECT telegram_id, phone, username FROM users"
+            ).fetchone()
+        self.assertEqual(columns, ["telegram_id", "phone", "username"])
+        self.assertEqual(user, (9, "+70000000000", "legacy"))
+
+    def test_faq_matches_case_and_punctuation_variants(self):
+        faq = [{
+            "question": "где мой заказ",
+            "answer": "Нашли",
+            "synonyms": ["статус заказа"],
+        }]
+        self.assertEqual(bot.answer_for("ГДЕ мой заказ?!", faq), "Нашли")
+        self.assertEqual(bot.answer_for("какой статус заказа", faq), "Нашли")
+        self.assertIsNone(bot.answer_for("другой вопрос", faq))
+
+
+if __name__ == "__main__":
+    unittest.main()

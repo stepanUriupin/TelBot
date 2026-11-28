@@ -1,0 +1,18 @@
+# STEPAN_U Telegram bot
+
+## Setup
+1. Install dependencies using the project interpreter:
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+2. Copy .env.example to .env and set BOT_TOKEN.
+3. Start the bot manually:
+   .\.venv\Scripts\python.exe src\bot.py
+4. The manager opens the bot, sends /start and /id. Add the returned numeric ID to MANAGER_CHAT_IDS in .env, then restart the project bot.
+5. Fill config/faq.json using the structure in config/faq.template.json.
+
+Until MANAGER_CHAT_IDS is configured, unknown questions are logged but no manager notification is sent. Each manager must send /start before notifications can be delivered.
+
+The bot uses Telegram polling and opens no local network port. SQLite is stored in data/bot.sqlite3. A full JSON snapshot is refreshed after each database change at data/data_export.json. Operational logs are written to logs/bot.log.
+
+FAQ entries have question, answer, and optional synonyms fields. Matching ignores case and punctuation and checks whether a configured phrase occurs in the message.
+
+Registration accepts only the user's own Telegram contact. A contact whose Telegram user ID differs from the sender is rejected.

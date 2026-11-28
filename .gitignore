@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.py[cod]
+data/*.sqlite3
+data/*.sqlite3-*
+data/data_export.json
+data/*.json.tmp
+logs/*.log
+logs/*.log.*

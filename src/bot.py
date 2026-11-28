@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+import json
+import logging
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+LOGS = ROOT / "logs"
+ENV_FILE = ROOT / ".env"
+DB_FILE = DATA / "bot.sqlite3"
+JSON_FILE = DATA / "data_export.json"
+FAQ_FILE = ROOT / "config" / "faq.json"
+
+
+def load_env() -> None:
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def stamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize(value: str) -> str:
+    return " ".join(re.findall(r"[a-zа-я0-9]+", value.casefold().replace("ё", "е")))
+
+
+def make_logger() -> logging.Logger:
+    LOGS.mkdir(exist_ok=True)
+    logger = logging.getLogger("stepan_bot")
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = RotatingFileHandler(
+        LOGS / "bot.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+    return logger
+
+
+class Store:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(DB_FILE, timeout=30)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def export(self, db: sqlite3.Connection) -> None:
+        users = [dict(row) for row in db.execute(
+            "SELECT telegram_id, phone, username FROM users ORDER BY telegram_id"
+        )]
+        messages = [dict(row) for row in db.execute("SELECT * FROM messages ORDER BY id")]
+        activity = [dict(row) for row in db.execute("""
+            SELECT a.telegram_id, a.username, s.first_started_at,
+                   a.last_activity_at, a.last_message
+            FROM user_activity AS a
+            LEFT JOIN start_visitors AS s USING (telegram_id)
+            ORDER BY a.telegram_id
+        """)]
+        payload = {"exported_at": stamp(), "users": users, "messages": messages,
+                   "activity": activity}
+        temp = JSON_FILE.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(JSON_FILE)
+
+    def initialize_sync(self) -> None:
+        DATA.mkdir(exist_ok=True)
+        with closing(self.connect()) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS users (
+                telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
+                direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
+                text TEXT NOT NULL, created_at TEXT NOT NULL,
+                FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS start_visitors (
+                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS user_activity (
+                telegram_id INTEGER PRIMARY KEY, username TEXT,
+                last_activity_at TEXT NOT NULL, last_message TEXT)""")
+
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+            if "registered_at" in columns:
+                db.execute("""INSERT OR IGNORE INTO start_visitors
+                    (telegram_id, first_started_at)
+                    SELECT telegram_id, registered_at FROM users""")
+                last_seen = "last_seen" if "last_seen" in columns else "registered_at"
+                db.execute(f"""INSERT OR IGNORE INTO user_activity
+                    (telegram_id, username, last_activity_at, last_message)
+                    SELECT telegram_id, username, {last_seen}, NULL FROM users""")
+            else:
+                db.execute("""INSERT OR IGNORE INTO start_visitors
+                    (telegram_id, first_started_at)
+                    SELECT telegram_id, ? FROM users""", (stamp(),))
+                db.execute("""INSERT OR IGNORE INTO user_activity
+                    (telegram_id, username, last_activity_at, last_message)
+                    SELECT telegram_id, username, ?, NULL FROM users""", (stamp(),))
+
+            if "registered_at" in columns or "first_name" in columns or "last_seen" in columns:
+                db.execute("""CREATE TABLE users_new (
+                    telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT)""")
+                db.execute("""INSERT INTO users_new (telegram_id, phone, username)
+                    SELECT telegram_id, phone, username FROM users""")
+                db.execute("DROP TABLE users")
+                db.execute("ALTER TABLE users_new RENAME TO users")
+            db.commit()
+            self.export(db)
+
+    async def initialize(self) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.initialize_sync)
+
+    def exists_sync(self, user_id: int) -> bool:
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM users WHERE telegram_id=?",
+                              (user_id,)).fetchone() is not None
+
+    async def exists(self, user_id: int) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(self.exists_sync, user_id)
+
+    def upsert_activity(self, db: sqlite3.Connection, user_id: int,
+                        username: str | None, last_message: str) -> None:
+        now = stamp()
+        db.execute("""INSERT INTO user_activity
+            (telegram_id, username, last_activity_at, last_message)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                username=excluded.username,
+                last_activity_at=excluded.last_activity_at,
+                last_message=excluded.last_message""",
+            (user_id, username, now, last_message))
+        db.execute("UPDATE users SET username=? WHERE telegram_id=?", (username, user_id))
+
+    def claim_first_start_sync(self, user_id: int, username: str | None) -> tuple[bool, str]:
+        now = stamp()
+        with closing(self.connect()) as db:
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO start_visitors (telegram_id, first_started_at) VALUES (?, ?)",
+                (user_id, now),
+            )
+            first_start = cursor.rowcount == 1
+            self.upsert_activity(db, user_id, username, "/start")
+            db.commit()
+            self.export(db)
+            return first_start, now
+
+    async def claim_first_start(self, user_id: int, username: str | None) -> tuple[bool, str]:
+        async with self.lock:
+            return await asyncio.to_thread(self.claim_first_start_sync, user_id, username)
+
+    def touch_activity_sync(self, user_id: int, username: str | None,
+                            last_message: str) -> None:
+        with closing(self.connect()) as db:
+            self.upsert_activity(db, user_id, username, last_message)
+            db.commit()
+            self.export(db)
+
+    async def touch_activity(self, user_id: int, username: str | None,
+                             last_message: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.touch_activity_sync, user_id, username, last_message)
+
+    def register_sync(self, user: Any, phone: str) -> None:
+        with closing(self.connect()) as db:
+            db.execute("""INSERT INTO users (telegram_id, phone, username) VALUES (?, ?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                phone=excluded.phone, username=excluded.username""",
+                (user.id, phone, user.username))
+            db.commit()
+            self.export(db)
+
+    async def register(self, user: Any, phone: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.register_sync, user, phone)
+
+    def record_sync(self, user_id: int, direction: str, text: str) -> None:
+        with closing(self.connect()) as db:
+            db.execute("""INSERT INTO messages
+                (telegram_id, direction, text, created_at) VALUES (?, ?, ?, ?)""",
+                (user_id, direction, text, stamp()))
+            db.commit()
+            self.export(db)
+
+    async def record(self, user_id: int, direction: str, text: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.record_sync, user_id, direction, text)
+
+def read_faq() -> list[dict[str, Any]]:
+    entries = json.loads(FAQ_FILE.read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError("config/faq.json must contain a JSON array")
+    for number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or not entry.get("question") or not entry.get("answer"):
+            raise ValueError(f"FAQ entry {number} needs question and answer")
+        if not isinstance(entry.get("synonyms", []), list):
+            raise ValueError(f"FAQ entry {number}: synonyms must be an array")
+    return entries
+
+
+def answer_for(text: str, faq: list[dict[str, Any]]) -> str | None:
+    normalized = normalize(text)
+    for entry in faq:
+        for variant in [entry["question"], *entry.get("synonyms", [])]:
+            phrase = normalize(str(variant))
+            if phrase and phrase in normalized:
+                return str(entry["answer"])
+    return None
+
+
+def contact_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("Поделиться номером телефона", request_contact=True)]],
+        resize_keyboard=True, one_time_keyboard=True,
+    )
+
+
+def deps(context: ContextTypes.DEFAULT_TYPE) -> tuple[Store, logging.Logger]:
+    return context.application.bot_data["store"], context.application.bot_data["logger"]
+
+
+async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    store, _ = deps(context)
+    user, message = update.effective_user, update.effective_message
+    if user and message:
+        await store.record(user.id, "out", text)
+        await message.reply_text(text)
+
+
+
+async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user and message:
+        await message.reply_text(f"Ваш Telegram ID: {user.id}")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store, logger = deps(context)
+    user, message = update.effective_user, update.effective_message
+    if not user or not message:
+        return
+    first_start, started_at = await store.claim_first_start(user.id, user.username)
+    if not first_start:
+        await reply(update, context, "Тестовый ответ на повторение")
+        return
+    logger.info("New user first start telegram_id=%s username=%s first_started_at=%s last_activity_at=%s last_message=%r",
+                user.id, user.username, started_at, started_at, "/start")
+    await reply(update, context, "Тестовое приветственное сообщение !!!!")
+    if await store.exists(user.id):
+        await reply(update, context, "Вы уже зарегистрированы. Задайте свой вопрос.")
+    else:
+        await message.reply_text("Для регистрации поделитесь своим номером через кнопку.",
+                                 reply_markup=contact_keyboard())
+
+
+async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    if message.text:
+        summary = message.text
+    elif message.contact:
+        summary = "[shared Telegram contact]"
+    elif message.caption:
+        summary = message.caption
+    else:
+        summary = "[non-text message]"
+    store, logger = deps(context)
+    await store.touch_activity(user.id, user.username, summary)
+    logger.info("User activity telegram_id=%s username=%s last_message=%r",
+                user.id, user.username, summary)
+
+async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store, logger = deps(context)
+    user, message = update.effective_user, update.effective_message
+    contact = message.contact if message else None
+    if not user or not message or not contact:
+        return
+    if contact.user_id != user.id:
+        logger.info("Rejected non-self contact telegram_id=%s", user.id)
+        await message.reply_text("Нужен ваш собственный контакт. Используйте кнопку Telegram.")
+        return
+    await store.register(user, contact.phone_number)
+    await message.reply_text("Регистрация завершена. Теперь задайте свой вопрос.",
+                             reply_markup=ReplyKeyboardRemove())
+
+
+async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store, logger = deps(context)
+    user, message = update.effective_user, update.effective_message
+    if not user or not message or not message.text:
+        return
+    if not await store.exists(user.id):
+        await message.reply_text("Сначала зарегистрируйтесь, отправив свой контакт через Telegram.",
+                                 reply_markup=contact_keyboard())
+        return
+    await store.record(user.id, "in", message.text)
+    answer = answer_for(message.text, context.application.bot_data["faq"])
+    if answer:
+        await reply(update, context, answer)
+        return
+    await reply(update, context, "Пока не могу ответить. Передал вопрос менеджеру.")
+    logger.warning("Unknown question telegram_id=%s username=%s question=%r",
+                   user.id, user.username, message.text)
+    for manager_id in context.application.bot_data["manager_ids"]:
+        try:
+            await context.bot.send_message(
+                chat_id=manager_id,
+                text=f"Новый вопрос без ответа\nПользователь: {user.full_name} (ID {user.id})\nВопрос: {message.text}",
+            )
+        except Exception:
+            logger.exception("Could not notify manager chat_id=%s", manager_id)
+
+
+async def post_init(application: Application) -> None:
+    await application.bot_data["store"].initialize()
+
+
+def main() -> None:
+    load_env()
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Set BOT_TOKEN in .env (see .env.example).")
+    manager_ids = [int(value.strip()) for value in os.getenv("MANAGER_CHAT_IDS", "").split(",")
+                   if value.strip()]
+    logger = make_logger()
+    if not manager_ids:
+        logger.warning("No manager chat IDs configured; unknown questions will only be logged.")
+    app = (Application.builder().token(token).concurrent_updates(16)
+           .post_init(post_init).build())
+    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_ids=manager_ids)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("id", show_id))
+    app.add_handler(MessageHandler(filters.CONTACT, receive_contact))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
+    app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)
+    logger.info("Starting bot; FAQ entries=%d manager chats=%d",
+                len(app.bot_data["faq"]), len(manager_ids))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
