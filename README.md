@@ -16,3 +16,7 @@ The bot uses Telegram polling and opens no local network port. SQLite is stored 
 FAQ entries have question, answer, and optional synonyms fields. Matching ignores case and punctuation and checks whether a configured phrase occurs in the message.
 
 Registration accepts only the user's own Telegram contact. A contact whose Telegram user ID differs from the sender is rejected.
+
+Greeting text is configured in config/messages.json. The first /start uses first_start; repeat /start messages are sent in order per user and cycle after the last entry. The sequence position is stored in SQLite.
+
+Managers whose Telegram IDs are listed in MANAGER_CHAT_IDS can open the manager menu with /manager. The menu lists unanswered questions; selecting a number opens a reply prompt, and the next message is sent to that user by the bot. Manager menu text is configured in config/messages.json under manager_hud.

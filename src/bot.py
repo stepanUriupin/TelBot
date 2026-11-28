@@ -23,6 +23,7 @@ ENV_FILE = ROOT / ".env"
 DB_FILE = DATA / "bot.sqlite3"
 JSON_FILE = DATA / "data_export.json"
 FAQ_FILE = ROOT / "config" / "faq.json"
+MESSAGES_FILE = ROOT / "config" / "messages.json"
 
 
 def load_env() -> None:
@@ -96,7 +97,7 @@ class Store:
         )]
         messages = [dict(row) for row in db.execute("SELECT * FROM messages ORDER BY id")]
         activity = [dict(row) for row in db.execute("""
-            SELECT a.telegram_id, a.username, s.first_started_at,
+            SELECT a.telegram_id, a.username, s.first_started_at, s.repeat_start_count,
                    a.last_activity_at, a.last_message
             FROM user_activity AS a
             LEFT JOIN start_visitors AS s USING (telegram_id)
@@ -119,10 +120,25 @@ class Store:
                 text TEXT NOT NULL, created_at TEXT NOT NULL,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS start_visitors (
-                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL)""")
+                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL,
+                repeat_start_count INTEGER NOT NULL DEFAULT 0)""")
+            start_columns = {row["name"] for row in db.execute("PRAGMA table_info(start_visitors)")}
+            if "repeat_start_count" not in start_columns:
+                db.execute("""ALTER TABLE start_visitors
+                    ADD COLUMN repeat_start_count INTEGER NOT NULL DEFAULT 0""")
             db.execute("""CREATE TABLE IF NOT EXISTS user_activity (
                 telegram_id INTEGER PRIMARY KEY, username TEXT,
                 last_activity_at TEXT NOT NULL, last_message TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                username TEXT,
+                display_name TEXT NOT NULL,
+                question TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'resolved')),
+                FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
 
             columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
             if "registered_at" in columns:
@@ -194,6 +210,31 @@ class Store:
         async with self.lock:
             return await asyncio.to_thread(self.claim_first_start_sync, user_id, username)
 
+    def next_repeat_start_sync(self, user_id: int, variant_count: int) -> int:
+        if variant_count <= 0:
+            raise ValueError("At least one repeat-start message is required")
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT repeat_start_count FROM start_visitors WHERE telegram_id=?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"No first /start record for Telegram ID {user_id}")
+            index = row["repeat_start_count"] % variant_count
+            db.execute(
+                "UPDATE start_visitors SET repeat_start_count=repeat_start_count+1 "
+                "WHERE telegram_id=?",
+                (user_id,),
+            )
+            db.commit()
+            self.export(db)
+            return index
+
+    async def next_repeat_start(self, user_id: int, variant_count: int) -> int:
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.next_repeat_start_sync, user_id, variant_count
+            )
     def touch_activity_sync(self, user_id: int, username: str | None,
                             last_message: str) -> None:
         with closing(self.connect()) as db:
@@ -231,6 +272,55 @@ class Store:
         async with self.lock:
             await asyncio.to_thread(self.record_sync, user_id, direction, text)
 
+    def add_pending_question_sync(self, user_id: int, username: str | None,
+                                  display_name: str, question: str) -> int:
+        with closing(self.connect()) as db:
+            cursor = db.execute("""INSERT INTO pending_questions
+                (telegram_id, username, display_name, question, created_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                (user_id, username, display_name, question, stamp()))
+            db.commit()
+            return int(cursor.lastrowid)
+
+    async def add_pending_question(self, user_id: int, username: str | None,
+                                   display_name: str, question: str) -> int:
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.add_pending_question_sync, user_id, username, display_name, question
+            )
+
+    def pending_questions_sync(self) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute("""SELECT id, telegram_id,
+                username, display_name, question, created_at
+                FROM pending_questions WHERE status='pending' ORDER BY id""")]
+
+    async def pending_questions(self) -> list[dict[str, Any]]:
+        async with self.lock:
+            return await asyncio.to_thread(self.pending_questions_sync)
+
+    def get_pending_question_sync(self, question_id: int) -> dict[str, Any] | None:
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT id, telegram_id, username, display_name, question
+                FROM pending_questions WHERE id=? AND status='pending'""",
+                (question_id,)).fetchone()
+            return dict(row) if row else None
+
+    async def get_pending_question(self, question_id: int) -> dict[str, Any] | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.get_pending_question_sync, question_id)
+
+    def resolve_question_sync(self, question_id: int) -> bool:
+        with closing(self.connect()) as db:
+            cursor = db.execute("""UPDATE pending_questions SET status='resolved'
+                WHERE id=? AND status='pending'""", (question_id,))
+            db.commit()
+            return cursor.rowcount == 1
+
+    async def resolve_question(self, question_id: int) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(self.resolve_question_sync, question_id)
+
 def read_faq() -> list[dict[str, Any]]:
     entries = json.loads(FAQ_FILE.read_text(encoding="utf-8"))
     if not isinstance(entries, list):
@@ -241,6 +331,34 @@ def read_faq() -> list[dict[str, Any]]:
         if not isinstance(entry.get("synonyms", []), list):
             raise ValueError(f"FAQ entry {number}: synonyms must be an array")
     return entries
+
+
+def read_messages() -> dict[str, Any]:
+    data = json.loads(MESSAGES_FILE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("config/messages.json must contain a JSON object")
+    first_start = data.get("first_start")
+    repeat_start = data.get("repeat_start")
+    if not isinstance(first_start, str) or not first_start.strip():
+        raise ValueError("config/messages.json needs a non-empty first_start string")
+    if not isinstance(repeat_start, list) or not repeat_start:
+        raise ValueError("config/messages.json needs a non-empty repeat_start array")
+    if any(not isinstance(text, str) or not text.strip() for text in repeat_start):
+        raise ValueError("Every repeat_start entry must be a non-empty string")
+    manager_hud = data.get("manager_hud")
+    if not isinstance(manager_hud, dict):
+        raise ValueError("config/messages.json needs a manager_hud object")
+    required_hud_messages = {
+        "unauthorized", "welcome", "requests_button", "requests_description",
+        "requests_empty", "requests_header", "request_item", "select_prompt",
+        "invalid_selection", "reply_mode", "answer_sent", "request_unavailable",
+        "delivery_failed", "unknown_question_notification",
+    }
+    for key in required_hud_messages:
+        if not isinstance(manager_hud.get(key), str) or not manager_hud[key].strip():
+            raise ValueError(f"config/messages.json manager_hud.{key} must be a non-empty string")
+    return {"first_start": first_start, "repeat_start": repeat_start,
+            "manager_hud": manager_hud}
 
 
 def answer_for(text: str, faq: list[dict[str, Any]]) -> str | None:
@@ -285,19 +403,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user, message = update.effective_user, update.effective_message
     if not user or not message:
         return
+    messages = context.application.bot_data["messages"]
     first_start, started_at = await store.claim_first_start(user.id, user.username)
     if not first_start:
-        await reply(update, context, "Тестовый ответ на повторение")
+        variants = messages["repeat_start"]
+        index = await store.next_repeat_start(user.id, len(variants))
+        await reply(update, context, variants[index])
         return
     logger.info("New user first start telegram_id=%s username=%s first_started_at=%s last_activity_at=%s last_message=%r",
                 user.id, user.username, started_at, started_at, "/start")
-    await reply(update, context, "Тестовое приветственное сообщение !!!!")
+    await reply(update, context, messages["first_start"])
     if await store.exists(user.id):
         await reply(update, context, "Вы уже зарегистрированы. Задайте свой вопрос.")
     else:
         await message.reply_text("Для регистрации поделитесь своим номером через кнопку.",
                                  reply_markup=contact_keyboard())
-
 
 async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -349,11 +469,20 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply(update, context, "Пока не могу ответить. Передал вопрос менеджеру.")
     logger.warning("Unknown question telegram_id=%s username=%s question=%r",
                    user.id, user.username, message.text)
+    request_id = await store.add_pending_question(
+        user.id, user.username, user.full_name, message.text
+    )
     for manager_id, manager_username in context.application.bot_data["manager_map"].items():
         try:
             await context.bot.send_message(
                 chat_id=manager_id,
-                text=f"Новый вопрос без ответа\nПользователь: {user.full_name} (ID {user.id})\nВопрос: {message.text}",
+                text=context.application.bot_data["messages"]["manager_hud"]
+                    ["unknown_question_notification"].format(
+                        request_id=request_id,
+                        display_name=user.full_name,
+                        telegram_id=user.id,
+                        question=message.text,
+                    ),
             )
         except Exception:
             logger.exception("Could not notify manager username=%s chat_id=%s", manager_username, manager_id)
@@ -374,9 +503,13 @@ def main() -> None:
         logger.warning("No manager chat IDs configured; unknown questions will only be logged.")
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
-    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map)
+    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map, messages=read_messages())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", show_id))
+    from manager_hud import manager_command, manager_text
+    app.add_handler(CommandHandler("manager", manager_command))
+    manager_text_filter = filters.User(user_id=list(manager_map)) & filters.TEXT & ~filters.COMMAND
+    app.add_handler(MessageHandler(manager_text_filter, manager_text))
     app.add_handler(MessageHandler(filters.CONTACT, receive_contact))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
     app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)

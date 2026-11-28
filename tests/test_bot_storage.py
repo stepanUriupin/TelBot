@@ -99,6 +99,31 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
     def test_manager_map_keeps_usernames_attached_to_ids(self):
         managers = bot.parse_manager_map('{"1990706617":"@fevyral"}')
         self.assertEqual(managers, {1990706617: "@fevyral"})
+
+    async def test_pending_questions_can_be_listed_and_resolved(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            42, "customer", "Customer Name", "Где мой заказ?"
+        )
+
+        requests = await self.store.pending_questions()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["id"], request_id)
+        self.assertEqual(requests[0]["question"], "Где мой заказ?")
+        self.assertEqual(
+            await self.store.get_pending_question(request_id),
+            {"id": request_id, "telegram_id": 42, "username": "customer",
+             "display_name": "Customer Name", "question": "Где мой заказ?"},
+        )
+
+        self.assertTrue(await self.store.resolve_question(request_id))
+        self.assertFalse(await self.store.resolve_question(request_id))
+        self.assertEqual(await self.store.pending_questions(), [])
+
+    def test_messages_config_has_manager_hud_copy(self):
+        messages = bot.read_messages()
+        self.assertIn("requests_button", messages["manager_hud"])
+
     def test_faq_matches_case_and_punctuation_variants(self):
         faq = [{
             "question": "где мой заказ",

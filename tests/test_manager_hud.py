@@ -1,0 +1,106 @@
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from telegram.error import TelegramError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+import bot
+from manager_hud import manager_command, manager_text
+
+
+class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        temp_path = Path(self.temp_dir.name)
+        self.original_paths = bot.DATA, bot.DB_FILE, bot.JSON_FILE
+        bot.DATA = temp_path
+        bot.DB_FILE = temp_path / "test.sqlite3"
+        bot.JSON_FILE = temp_path / "export.json"
+        self.store = bot.Store()
+        self.manager_id = 1990706617
+        self.messages = bot.read_messages()
+        self.context = SimpleNamespace(
+            application=SimpleNamespace(bot_data={
+                "store": self.store,
+                "messages": self.messages,
+                "manager_map": {self.manager_id: "@manager"},
+            }),
+            user_data={},
+            bot=SimpleNamespace(send_message=AsyncMock()),
+        )
+
+    def tearDown(self):
+        bot.DATA, bot.DB_FILE, bot.JSON_FILE = self.original_paths
+        self.temp_dir.cleanup()
+
+    def update(self, user_id, text):
+        message = SimpleNamespace(text=text, reply_text=AsyncMock())
+        user = SimpleNamespace(id=user_id)
+        return SimpleNamespace(effective_user=user, effective_message=message), message
+
+    async def test_non_manager_gets_configured_denial(self):
+        update, message = self.update(12, "/manager")
+        await manager_command(update, self.context)
+        message.reply_text.assert_awaited_once_with(
+            self.messages["manager_hud"]["unauthorized"]
+        )
+
+    async def test_manager_can_select_and_send_answer(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            42, "customer", "Customer Name", "Где мой заказ?"
+        )
+
+        update, welcome_message = self.update(self.manager_id, "/manager")
+        await manager_command(update, self.context)
+        welcome_message.reply_text.assert_awaited_once()
+
+        update, list_message = self.update(self.manager_id, "Проверить запросы")
+        await manager_text(update, self.context)
+        list_message.reply_text.assert_awaited_once()
+        self.assertEqual(self.context.user_data["manager_selecting_request"]["1"], request_id)
+
+        update, selection_message = self.update(self.manager_id, "1")
+        await manager_text(update, self.context)
+        self.assertIn("меню ответа", selection_message.reply_text.await_args.args[0])
+
+        update, answer_message = self.update(self.manager_id, "Ваш заказ уже отправлен.")
+        await manager_text(update, self.context)
+        self.context.bot.send_message.assert_awaited_once_with(
+            chat_id=42, text="Ваш заказ уже отправлен."
+        )
+        self.assertEqual(await self.store.pending_questions(), [])
+        with closing(bot.Store().connect()) as db:
+            sent_answer = db.execute(
+                "SELECT telegram_id, direction, text FROM messages"
+            ).fetchone()
+        self.assertEqual(tuple(sent_answer), (42, "out", "Ваш заказ уже отправлен."))
+        answer_message.reply_text.assert_awaited_once_with(
+            self.messages["manager_hud"]["answer_sent"]
+        )
+
+    async def test_failed_delivery_keeps_request_open_for_retry(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            42, "customer", "Customer Name", "Где мой заказ?"
+        )
+        self.context.user_data["manager_replying_to_user"] = request_id
+        self.context.bot.send_message.side_effect = TelegramError("delivery failed")
+        update, answer_message = self.update(self.manager_id, "Попробуйте позже.")
+
+        await manager_text(update, self.context)
+
+        self.assertIn("manager_replying_to_user", self.context.user_data)
+        self.assertEqual(len(await self.store.pending_questions()), 1)
+        answer_message.reply_text.assert_awaited_once_with(
+            self.messages["manager_hud"]["delivery_failed"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
