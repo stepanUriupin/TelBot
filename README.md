@@ -6,10 +6,10 @@
 2. Copy .env.example to .env and set BOT_TOKEN.
 3. Start the bot manually:
    .\.venv\Scripts\python.exe src\bot.py
-4. The manager opens the bot, sends /start and /id. Add the returned numeric ID to MANAGER_CHAT_IDS in .env, then restart the project bot.
+4. The manager opens the bot, sends /start and /id. Add the returned ID and username to the MANAGER_CHAT_IDS JSON object in .env, for example {"1990706617":"@fevyral"}, then restart the project bot.
 5. Fill config/faq.json using the structure in config/faq.template.json.
 
-Until MANAGER_CHAT_IDS is configured, unknown questions are logged but no manager notification is sent. Each manager must send /start before notifications can be delivered.
+MANAGER_CHAT_IDS is a JSON object mapping numeric chat IDs to usernames. Until it contains at least one entry, unknown questions are logged but no manager notification is sent. Each manager must send /start before notifications can be delivered.
 
 The bot uses Telegram polling and opens no local network port. SQLite is stored in data/bot.sqlite3. A full JSON snapshot is refreshed after each database change at data/data_export.json. Operational logs are written to logs/bot.log.
 

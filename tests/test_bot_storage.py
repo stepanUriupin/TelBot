@@ -96,6 +96,9 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(columns, ["telegram_id", "phone", "username"])
         self.assertEqual(user, (9, "+70000000000", "legacy"))
 
+    def test_manager_map_keeps_usernames_attached_to_ids(self):
+        managers = bot.parse_manager_map('{"1990706617":"@fevyral"}')
+        self.assertEqual(managers, {1990706617: "@fevyral"})
     def test_faq_matches_case_and_punctuation_variants(self):
         faq = [{
             "question": "где мой заказ",

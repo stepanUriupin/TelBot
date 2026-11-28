@@ -14,6 +14,7 @@ from typing import Any
 
 from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.error import InvalidToken
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
@@ -33,6 +34,28 @@ def load_env() -> None:
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
+
+def parse_manager_map(raw: str) -> dict[int, str]:
+    raw = raw.strip() or "{}"
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError('MANAGER_CHAT_IDS must be a JSON object mapping IDs to usernames') from exc
+    if not isinstance(entries, dict):
+        raise ValueError('MANAGER_CHAT_IDS must be a JSON object mapping IDs to usernames')
+
+    managers: dict[int, str] = {}
+    for raw_id, raw_username in entries.items():
+        try:
+            manager_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid manager Telegram ID: {raw_id!r}") from exc
+        if not isinstance(raw_username, str) or not raw_username.strip():
+            raise ValueError(f"Manager {manager_id} needs a non-empty username label")
+        if manager_id in managers:
+            raise ValueError(f"Duplicate manager Telegram ID: {manager_id}")
+        managers[manager_id] = raw_username.strip()
+    return managers
 
 def stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -326,14 +349,14 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply(update, context, "Пока не могу ответить. Передал вопрос менеджеру.")
     logger.warning("Unknown question telegram_id=%s username=%s question=%r",
                    user.id, user.username, message.text)
-    for manager_id in context.application.bot_data["manager_ids"]:
+    for manager_id, manager_username in context.application.bot_data["manager_map"].items():
         try:
             await context.bot.send_message(
                 chat_id=manager_id,
                 text=f"Новый вопрос без ответа\nПользователь: {user.full_name} (ID {user.id})\nВопрос: {message.text}",
             )
         except Exception:
-            logger.exception("Could not notify manager chat_id=%s", manager_id)
+            logger.exception("Could not notify manager username=%s chat_id=%s", manager_username, manager_id)
 
 
 async def post_init(application: Application) -> None:
@@ -345,22 +368,25 @@ def main() -> None:
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Set BOT_TOKEN in .env (see .env.example).")
-    manager_ids = [int(value.strip()) for value in os.getenv("MANAGER_CHAT_IDS", "").split(",")
-                   if value.strip()]
+    manager_map = parse_manager_map(os.getenv("MANAGER_CHAT_IDS", "{}"))
     logger = make_logger()
-    if not manager_ids:
+    if not manager_map:
         logger.warning("No manager chat IDs configured; unknown questions will only be logged.")
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
-    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_ids=manager_ids)
+    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", show_id))
     app.add_handler(MessageHandler(filters.CONTACT, receive_contact))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
     app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)
     logger.info("Starting bot; FAQ entries=%d manager chats=%d",
-                len(app.bot_data["faq"]), len(manager_ids))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+                len(app.bot_data["faq"]), len(manager_map))
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    except InvalidToken:
+        logger.error("Telegram rejected BOT_TOKEN; secret omitted from this log.")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
