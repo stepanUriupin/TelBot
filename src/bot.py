@@ -124,7 +124,7 @@ class Store:
         with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS users (
                 telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT,
-                source TEXT)""")
+                source TEXT, source_asked INTEGER NOT NULL DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
                 direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
@@ -162,6 +162,10 @@ class Store:
             if "source" not in columns:
                 db.execute("ALTER TABLE users ADD COLUMN source TEXT")
                 columns.add("source")
+            if "source_asked" not in columns:
+                db.execute("""ALTER TABLE users ADD COLUMN source_asked
+                    INTEGER NOT NULL DEFAULT 0""")
+                columns.add("source_asked")
             if "registered_at" in columns:
                 db.execute("""INSERT OR IGNORE INTO start_visitors
                     (telegram_id, first_started_at)
@@ -181,10 +185,11 @@ class Store:
             if "registered_at" in columns or "first_name" in columns or "last_seen" in columns:
                 db.execute("""CREATE TABLE users_new (
                     telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL,
-                    username TEXT, source TEXT)""")
+                    username TEXT, source TEXT,
+                    source_asked INTEGER NOT NULL DEFAULT 0)""")
                 db.execute("""INSERT INTO users_new
-                    (telegram_id, phone, username, source)
-                    SELECT telegram_id, phone, username, source FROM users""")
+                    (telegram_id, phone, username, source, source_asked)
+                    SELECT telegram_id, phone, username, source, source_asked FROM users""")
                 db.execute("DROP TABLE users")
                 db.execute("ALTER TABLE users_new RENAME TO users")
             db.commit()
@@ -398,7 +403,8 @@ class Store:
 
     def set_user_source_sync(self, user_id: int, source: str) -> None:
         with closing(self.connect()) as db:
-            db.execute("UPDATE users SET source=? WHERE telegram_id=?", (source, user_id))
+            db.execute("""UPDATE users SET source=?, source_asked=1
+                WHERE telegram_id=?""", (source, user_id))
             db.commit()
             self.export_if_due(db)
 
@@ -406,14 +412,24 @@ class Store:
         async with self.lock:
             await asyncio.to_thread(self.set_user_source_sync, user_id, source)
 
-    def get_user_source_sync(self, user_id: int) -> str | None:
+    def mark_user_source_asked_sync(self, user_id: int) -> None:
         with closing(self.connect()) as db:
-            row = db.execute("SELECT source FROM users WHERE telegram_id=?", (user_id,)).fetchone()
-            return row["source"] if row else None
+            db.execute("UPDATE users SET source_asked=1 WHERE telegram_id=?", (user_id,))
+            db.commit()
 
-    async def get_user_source(self, user_id: int) -> str | None:
+    async def mark_user_source_asked(self, user_id: int) -> None:
         async with self.lock:
-            return await asyncio.to_thread(self.get_user_source_sync, user_id)
+            await asyncio.to_thread(self.mark_user_source_asked_sync, user_id)
+
+    def user_source_was_asked_sync(self, user_id: int) -> bool:
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT source, source_asked FROM users
+                WHERE telegram_id=?""", (user_id,)).fetchone()
+            return bool(row and (row["source"] or row["source_asked"]))
+
+    async def user_source_was_asked(self, user_id: int) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(self.user_source_was_asked_sync, user_id)
 
     def resolve_question_sync(self, question_id: int) -> bool:
         with closing(self.connect()) as db:

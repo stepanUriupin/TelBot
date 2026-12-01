@@ -194,8 +194,8 @@ async def _send_lead(update: Update, context: ContextTypes.DEFAULT_TYPE,
         except Exception:
             logger.exception("Could not notify manager username=%s chat_id=%s",
                              manager_username, manager_id)
-    has_source = await store.get_user_source(user.id)
-    if has_source:
+    source_was_asked = await store.user_source_was_asked(user.id)
+    if source_was_asked:
         context.user_data["guided"] = {"stage": "main"}
         confirmation = ("Спасибо! Передал заявку менеджеру. Регистрация завершена."
                         if delivered else
@@ -367,6 +367,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "Чат или канал": "Чат или канал",
         }
         if text == "Пропустить":
+            await context.application.bot_data["store"].mark_user_source_asked(user.id)
             context.user_data["guided"] = {"stage": "main"}
             await message.reply_text("Хорошо. Если понадобится помощь, выберите пункт меню.",
                                      reply_markup=_keyboard(context, _main_keyboard()))
@@ -391,6 +392,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if stage == "source_other":
         if text == "Пропустить":
+            await context.application.bot_data["store"].mark_user_source_asked(user.id)
             context.user_data["guided"] = {"stage": "main"}
             await message.reply_text("Хорошо. Если понадобится помощь, выберите пункт меню.",
                                      reply_markup=_keyboard(context, _main_keyboard()))
