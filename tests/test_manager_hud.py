@@ -43,6 +43,16 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         user = SimpleNamespace(id=user_id)
         return SimpleNamespace(effective_user=user, effective_message=message), message
 
+    async def test_manager_can_use_client_start_menu_buttons(self):
+        await self.store.initialize()
+        self.context.user_data["guided"] = {"stage": "main"}
+        update, message = self.update(self.manager_id, "Рассчитать доставку")
+
+        await bot.dispatch_text(update, self.context)
+
+        self.assertEqual(self.context.user_data["guided"]["stage"], "route")
+        self.assertIn("Укажите город отправления", message.reply_text.await_args.args[0])
+
     async def test_non_manager_gets_configured_denial(self):
         update, message = self.update(12, "/manager")
         await manager_command(update, self.context)

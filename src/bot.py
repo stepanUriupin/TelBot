@@ -529,8 +529,30 @@ async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    for key in ("manager_selecting_request", "manager_current_request",
+                "manager_replying_to_user"):
+        context.user_data.pop(key, None)
     from guided_flow import start_flow
     await start_flow(update, context)
+
+
+async def dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user, message = update.effective_user, update.effective_message
+    if not user or not message or not message.text:
+        return
+    manager_states = (
+        "manager_selecting_request", "manager_current_request",
+        "manager_replying_to_user",
+    )
+    is_manager = user.id in context.application.bot_data["manager_map"]
+    is_in_manager_hud = any(key in context.user_data for key in manager_states)
+    manager_button = context.application.bot_data["messages"]["manager_hud"]["requests_button"]
+    if is_manager and (is_in_manager_hud or message.text.strip() == manager_button):
+        from manager_hud import manager_text
+        await manager_text(update, context)
+        return
+    from guided_flow import handle_text
+    await handle_text(update, context)
 
 
 async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -569,13 +591,11 @@ def main() -> None:
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map, messages=read_messages())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", show_id))
-    from manager_hud import manager_command, manager_text
+    from manager_hud import manager_command
     app.add_handler(CommandHandler("manager", manager_command))
-    manager_text_filter = filters.User(user_id=list(manager_map)) & filters.TEXT & ~filters.COMMAND
-    app.add_handler(MessageHandler(manager_text_filter, manager_text))
-    from guided_flow import handle_contact, handle_text
+    from guided_flow import handle_contact
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, dispatch_text))
     app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)
     logger.info("Starting bot; FAQ entries=%d manager chats=%d",
                 len(app.bot_data["faq"]), len(manager_map))
