@@ -10,7 +10,7 @@ from telegram.error import TelegramError
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 import bot
-from manager_hud import manager_command, manager_text
+from manager_hud import ACCEPT_REQUEST, REPLY_TO_USER, manager_command, manager_text
 
 
 class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
@@ -67,7 +67,11 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
 
         update, selection_message = self.update(self.manager_id, "1")
         await manager_text(update, self.context)
-        self.assertIn("меню ответа", selection_message.reply_text.await_args.args[0])
+        self.assertIn("Карточка клиента", selection_message.reply_text.await_args.args[0])
+
+        update, prompt_message = self.update(self.manager_id, REPLY_TO_USER)
+        await manager_text(update, self.context)
+        self.assertIn("Напишите ответ", prompt_message.reply_text.await_args.args[0])
 
         update, answer_message = self.update(self.manager_id, "Ваш заказ уже отправлен.")
         await manager_text(update, self.context)
@@ -83,6 +87,29 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         answer_message.reply_text.assert_awaited_once_with(
             self.messages["manager_hud"]["answer_sent"]
         )
+
+    async def test_manager_acceptance_notifies_client_and_claims_request(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            42, "customer", "Customer Name", "Заявка на расчёт"
+        )
+        update, _ = self.update(self.manager_id, "/manager")
+        await manager_command(update, self.context)
+        update, _ = self.update(self.manager_id, "Проверить запросы")
+        await manager_text(update, self.context)
+        update, _ = self.update(self.manager_id, "1")
+        await manager_text(update, self.context)
+
+        update, accepted_message = self.update(self.manager_id, ACCEPT_REQUEST)
+        await manager_text(update, self.context)
+
+        self.context.bot.send_message.assert_awaited_once_with(
+            chat_id=42,
+            text=("Вашу заявку принял в работу менеджер @manager. "
+                  "Он изучит предоставленные данные и свяжется с вами с ответом в ближайшее время."),
+        )
+        self.assertEqual((await self.store.get_pending_question(request_id))["accepted_by"], self.manager_id)
+        self.assertIn("Клиент получил уведомление", accepted_message.reply_text.await_args.args[0])
 
     async def test_failed_delivery_keeps_request_open_for_retry(self):
         await self.store.initialize()

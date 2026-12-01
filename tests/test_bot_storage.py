@@ -45,14 +45,15 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.store.register(FakeUser(), "+79990000000")
         await self.store.record(FakeUser.id, "in", "последнее тестовое сообщение")
+        await self.store.initialize()  # Startup performs the documented forced export.
 
         with closing(sqlite3.connect(bot.DB_FILE)) as db:
             columns = [row[1] for row in db.execute("PRAGMA table_info(users)")]
             user = db.execute(
-                "SELECT telegram_id, phone, username FROM users"
+                "SELECT telegram_id, phone, username, source, source_asked FROM users"
             ).fetchone()
-        self.assertEqual(columns, ["telegram_id", "phone", "username"])
-        self.assertEqual(user, (FakeUser.id, "+79990000000", FakeUser.username))
+        self.assertEqual(columns, ["telegram_id", "phone", "username", "source", "source_asked"])
+        self.assertEqual(user, (FakeUser.id, "+79990000000", FakeUser.username, None, 0))
 
         export = json.loads(bot.JSON_FILE.read_text(encoding="utf-8"))
         activity = export["activity"][0]
@@ -91,10 +92,27 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(legacy_db)) as db:
             columns = [row[1] for row in db.execute("PRAGMA table_info(users)")]
             user = db.execute(
-                "SELECT telegram_id, phone, username FROM users"
+                "SELECT telegram_id, phone, username, source, source_asked FROM users"
             ).fetchone()
-        self.assertEqual(columns, ["telegram_id", "phone", "username"])
-        self.assertEqual(user, (9, "+70000000000", "legacy"))
+        self.assertEqual(columns, ["telegram_id", "phone", "username", "source", "source_asked"])
+        self.assertEqual(user, (9, "+70000000000", "legacy", None, 0))
+
+    async def test_optional_source_is_saved_on_user_record(self):
+        await self.store.initialize()
+        await self.store.register(FakeUser(), "+79990000000")
+        self.assertFalse(await self.store.user_source_was_asked(FakeUser.id))
+
+        await self.store.set_user_source(FakeUser.id, "Рекомендация")
+
+        self.assertTrue(await self.store.user_source_was_asked(FakeUser.id))
+        with closing(self.store.connect()) as db:
+            source = db.execute(
+                "SELECT source FROM users WHERE telegram_id=?", (FakeUser.id,)
+            ).fetchone()[0]
+        self.assertEqual(source, "Рекомендация")
+
+        await self.store.mark_user_source_asked(FakeUser.id)
+        self.assertTrue(await self.store.user_source_was_asked(FakeUser.id))
 
     def test_manager_map_keeps_usernames_attached_to_ids(self):
         managers = bot.parse_manager_map('{"1990706617":"@fevyral"}')
@@ -113,7 +131,8 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.store.get_pending_question(request_id),
             {"id": request_id, "telegram_id": 42, "username": "customer",
-             "display_name": "Customer Name", "question": "Где мой заказ?"},
+             "display_name": "Customer Name", "question": "Где мой заказ?",
+             "accepted_by": None, "accepted_at": None},
         )
 
         self.assertTrue(await self.store.resolve_question(request_id))
