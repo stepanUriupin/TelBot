@@ -299,6 +299,24 @@ class Store:
                 self.add_pending_question_sync, user_id, username, display_name, question
             )
 
+    def create_lead_sync(self, user: Any, phone: str, card: str) -> int:
+        with closing(self.connect()) as db:
+            db.execute("""INSERT INTO users (telegram_id, phone, username) VALUES (?, ?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                phone=excluded.phone, username=excluded.username""",
+                (user.id, phone, user.username))
+            cursor = db.execute("""INSERT INTO pending_questions
+                (telegram_id, username, display_name, question, created_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                (user.id, user.username, user.full_name, card, stamp()))
+            db.commit()
+            self.export_if_due(db)
+            return int(cursor.lastrowid)
+
+    async def create_lead(self, user: Any, phone: str, card: str) -> int:
+        async with self.lock:
+            return await asyncio.to_thread(self.create_lead_sync, user, phone, card)
+
     def pending_questions_sync(self) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id, telegram_id,
@@ -338,6 +356,12 @@ def read_faq() -> list[dict[str, Any]]:
     for number, entry in enumerate(entries, 1):
         if not isinstance(entry, dict) or not entry.get("question") or not entry.get("answer"):
             raise ValueError(f"FAQ entry {number} needs question and answer")
+        if entry.get("category") not in {
+            "delivery", "customs", "services", "company"
+        }:
+            raise ValueError(
+                f"FAQ entry {number}: category must be delivery, customs, services, or company"
+            )
         if not isinstance(entry.get("synonyms", []), list):
             raise ValueError(f"FAQ entry {number}: synonyms must be an array")
     return entries
@@ -409,25 +433,9 @@ async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    store, logger = deps(context)
-    user, message = update.effective_user, update.effective_message
-    if not user or not message:
-        return
-    messages = context.application.bot_data["messages"]
-    first_start, started_at = await store.claim_first_start(user.id, user.username)
-    if not first_start:
-        variants = messages["repeat_start"]
-        index = await store.next_repeat_start(user.id, len(variants))
-        await reply(update, context, variants[index])
-        return
-    logger.info("New user first start telegram_id=%s username=%s first_started_at=%s",
-                user.id, user.username, started_at)
-    await reply(update, context, messages["first_start"])
-    if await store.exists(user.id):
-        await reply(update, context, "Вы уже зарегистрированы. Задайте свой вопрос.")
-    else:
-        await message.reply_text("Для регистрации поделитесь своим номером через кнопку.",
-                                 reply_markup=contact_keyboard())
+    from guided_flow import start_flow
+    await start_flow(update, context)
+
 
 async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -446,56 +454,6 @@ async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await store.touch_activity(user.id, user.username, summary)
     logger.debug("User activity telegram_id=%s username=%s", user.id, user.username)
 
-async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    store, logger = deps(context)
-    user, message = update.effective_user, update.effective_message
-    contact = message.contact if message else None
-    if not user or not message or not contact:
-        return
-    if contact.user_id != user.id:
-        logger.info("Rejected non-self contact telegram_id=%s", user.id)
-        await message.reply_text("Нужен ваш собственный контакт. Используйте кнопку Telegram.")
-        return
-    await store.register(user, contact.phone_number)
-    await message.reply_text("Регистрация завершена. Теперь задайте свой вопрос.",
-                             reply_markup=ReplyKeyboardRemove())
-
-
-async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    store, logger = deps(context)
-    user, message = update.effective_user, update.effective_message
-    if not user or not message or not message.text:
-        return
-    if not await store.exists(user.id):
-        await message.reply_text("Сначала зарегистрируйтесь, отправив свой контакт через Telegram.",
-                                 reply_markup=contact_keyboard())
-        return
-    await store.record(user.id, "in", message.text)
-    answer = answer_for(message.text, context.application.bot_data["faq"])
-    if answer:
-        await reply(update, context, answer)
-        return
-    await reply(update, context, "Пока не могу ответить. Передал вопрос менеджеру.")
-    logger.warning("Unknown question received telegram_id=%s username=%s",
-                   user.id, user.username)
-    request_id = await store.add_pending_question(
-        user.id, user.username, user.full_name, message.text
-    )
-    for manager_id, manager_username in context.application.bot_data["manager_map"].items():
-        try:
-            await context.bot.send_message(
-                chat_id=manager_id,
-                text=context.application.bot_data["messages"]["manager_hud"]
-                    ["unknown_question_notification"].format(
-                        request_id=request_id,
-                        display_name=user.full_name,
-                        telegram_id=user.id,
-                        question=message.text,
-                    ),
-            )
-        except Exception:
-            logger.exception("Could not notify manager username=%s chat_id=%s", manager_username, manager_id)
-
 
 async def post_init(application: Application) -> None:
     await application.bot_data["store"].initialize()
@@ -509,7 +467,7 @@ def main() -> None:
     manager_map = parse_manager_map(os.getenv("MANAGER_CHAT_IDS", "{}"))
     logger = make_logger()
     if not manager_map:
-        logger.warning("No manager chat IDs configured; unknown questions will only be logged.")
+        logger.warning("No manager chat IDs configured; submitted requests will be saved but cannot be sent directly.")
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map, messages=read_messages())
@@ -519,8 +477,9 @@ def main() -> None:
     app.add_handler(CommandHandler("manager", manager_command))
     manager_text_filter = filters.User(user_id=list(manager_map)) & filters.TEXT & ~filters.COMMAND
     app.add_handler(MessageHandler(manager_text_filter, manager_text))
-    app.add_handler(MessageHandler(filters.CONTACT, receive_contact))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
+    from guided_flow import handle_contact, handle_text
+    app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)
     logger.info("Starting bot; FAQ entries=%d manager chats=%d",
                 len(app.bot_data["faq"]), len(manager_map))
