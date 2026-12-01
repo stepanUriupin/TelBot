@@ -103,7 +103,7 @@ class Store:
 
     def export(self, db: sqlite3.Connection) -> None:
         users = [dict(row) for row in db.execute(
-            "SELECT telegram_id, phone, username FROM users ORDER BY telegram_id"
+            "SELECT telegram_id, phone, username, source FROM users ORDER BY telegram_id"
         )]
         messages = [dict(row) for row in db.execute("SELECT * FROM messages ORDER BY id")]
         activity = [dict(row) for row in db.execute("""
@@ -123,7 +123,8 @@ class Store:
         DATA.mkdir(exist_ok=True)
         with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS users (
-                telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT)""")
+                telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT,
+                source TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
                 direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
@@ -148,9 +149,19 @@ class Store:
                 created_at TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending'
                     CHECK(status IN ('pending', 'resolved')),
+                accepted_by INTEGER,
+                accepted_at TEXT,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
+            pending_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_questions)")}
+            if "accepted_by" not in pending_columns:
+                db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_by INTEGER")
+            if "accepted_at" not in pending_columns:
+                db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_at TEXT")
 
             columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+            if "source" not in columns:
+                db.execute("ALTER TABLE users ADD COLUMN source TEXT")
+                columns.add("source")
             if "registered_at" in columns:
                 db.execute("""INSERT OR IGNORE INTO start_visitors
                     (telegram_id, first_started_at)
@@ -169,9 +180,11 @@ class Store:
 
             if "registered_at" in columns or "first_name" in columns or "last_seen" in columns:
                 db.execute("""CREATE TABLE users_new (
-                    telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL, username TEXT)""")
-                db.execute("""INSERT INTO users_new (telegram_id, phone, username)
-                    SELECT telegram_id, phone, username FROM users""")
+                    telegram_id INTEGER PRIMARY KEY, phone TEXT NOT NULL,
+                    username TEXT, source TEXT)""")
+                db.execute("""INSERT INTO users_new
+                    (telegram_id, phone, username, source)
+                    SELECT telegram_id, phone, username, source FROM users""")
                 db.execute("DROP TABLE users")
                 db.execute("ALTER TABLE users_new RENAME TO users")
             db.commit()
@@ -320,7 +333,7 @@ class Store:
     def pending_questions_sync(self) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id, telegram_id,
-                username, display_name, question, created_at
+                username, display_name, question, created_at, accepted_by, accepted_at
                 FROM pending_questions WHERE status='pending' ORDER BY id""")]
 
     async def pending_questions(self) -> list[dict[str, Any]]:
@@ -329,7 +342,8 @@ class Store:
 
     def get_pending_question_sync(self, question_id: int) -> dict[str, Any] | None:
         with closing(self.connect()) as db:
-            row = db.execute("""SELECT id, telegram_id, username, display_name, question
+            row = db.execute("""SELECT id, telegram_id, username, display_name,
+                question, accepted_by, accepted_at
                 FROM pending_questions WHERE id=? AND status='pending'""",
                 (question_id,)).fetchone()
             return dict(row) if row else None
@@ -337,6 +351,69 @@ class Store:
     async def get_pending_question(self, question_id: int) -> dict[str, Any] | None:
         async with self.lock:
             return await asyncio.to_thread(self.get_pending_question_sync, question_id)
+
+    def claim_question_sync(self, question_id: int, manager_id: int) -> tuple[str, dict[str, Any] | None]:
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT id, telegram_id, username, display_name,
+                question, accepted_by FROM pending_questions
+                WHERE id=? AND status='pending'""", (question_id,)).fetchone()
+            if row is None:
+                return "unavailable", None
+            request = dict(row)
+            if request["accepted_by"] is not None:
+                return ("already_mine" if request["accepted_by"] == manager_id
+                        else "already_claimed"), request
+            cursor = db.execute("""UPDATE pending_questions
+                SET accepted_by=?, accepted_at=?
+                WHERE id=? AND status='pending' AND accepted_by IS NULL""",
+                (manager_id, stamp(), question_id))
+            db.commit()
+            if cursor.rowcount == 1:
+                request["accepted_by"] = manager_id
+                return "claimed", request
+            latest = db.execute("""SELECT id, telegram_id, username, display_name,
+                question, accepted_by FROM pending_questions
+                WHERE id=? AND status='pending'""", (question_id,)).fetchone()
+            if latest is not None and latest["accepted_by"] is not None:
+                latest = dict(latest)
+                return ("already_mine" if latest["accepted_by"] == manager_id
+                        else "already_claimed"), latest
+            return "unavailable", None
+
+    async def claim_question(self, question_id: int, manager_id: int) -> tuple[str, dict[str, Any] | None]:
+        async with self.lock:
+            return await asyncio.to_thread(self.claim_question_sync, question_id, manager_id)
+
+    def release_question_sync(self, question_id: int, manager_id: int) -> None:
+        with closing(self.connect()) as db:
+            db.execute("""UPDATE pending_questions
+                SET accepted_by=NULL, accepted_at=NULL
+                WHERE id=? AND status='pending' AND accepted_by=?""",
+                (question_id, manager_id))
+            db.commit()
+
+    async def release_question(self, question_id: int, manager_id: int) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.release_question_sync, question_id, manager_id)
+
+    def set_user_source_sync(self, user_id: int, source: str) -> None:
+        with closing(self.connect()) as db:
+            db.execute("UPDATE users SET source=? WHERE telegram_id=?", (source, user_id))
+            db.commit()
+            self.export_if_due(db)
+
+    async def set_user_source(self, user_id: int, source: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self.set_user_source_sync, user_id, source)
+
+    def get_user_source_sync(self, user_id: int) -> str | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT source FROM users WHERE telegram_id=?", (user_id,)).fetchone()
+            return row["source"] if row else None
+
+    async def get_user_source(self, user_id: int) -> str | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.get_user_source_sync, user_id)
 
     def resolve_question_sync(self, question_id: int) -> bool:
         with closing(self.connect()) as db:

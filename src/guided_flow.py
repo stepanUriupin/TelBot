@@ -194,17 +194,28 @@ async def _send_lead(update: Update, context: ContextTypes.DEFAULT_TYPE,
         except Exception:
             logger.exception("Could not notify manager username=%s chat_id=%s",
                              manager_username, manager_id)
-    context.user_data["guided"] = {"stage": "main"}
+    has_source = await store.get_user_source(user.id)
+    if has_source:
+        context.user_data["guided"] = {"stage": "main"}
+        confirmation = ("Спасибо! Передал заявку менеджеру. Регистрация завершена."
+                        if delivered else
+                        "Заявка сохранена в очереди, но уведомить менеджера пока не удалось.")
+        await message.reply_text(
+            confirmation, reply_markup=_keyboard(context, _main_keyboard())
+        )
+        return
+
+    context.user_data["guided"] = {"stage": "source", "lead_id": request_id}
     if delivered:
-        await message.reply_text(
-            "Спасибо! Передал заявку менеджеру. Регистрация завершена.",
-            reply_markup=_keyboard(context, _main_keyboard()),
-        )
+        confirmation = "Спасибо! Передал заявку менеджеру. Регистрация завершена."
     else:
-        await message.reply_text(
-            "Заявка сохранена, но сейчас не удалось уведомить менеджера. Она доступна в очереди; пожалуйста, повторите попытку связи позже.",
-            reply_markup=_keyboard(context, _main_keyboard()),
-        )
+        confirmation = "Заявка сохранена в очереди, но уведомить менеджера пока не удалось."
+    await message.reply_text(
+        confirmation + "\n\nНеобязательный вопрос: откуда вы узнали о нашей компании?",
+        reply_markup=_keyboard(context, [["По рекомендации", "Поиск в интернете"],
+                                       ["Социальные сети", "Чат или канал"],
+                                       ["Другое", "Пропустить"]]),
+    )
 
 
 async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -346,6 +357,52 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await _show_order_review(message, context, user, draft)
         else:
             await _ask_next(message, context, draft)
+        return
+
+    if stage == "source":
+        source_values = {
+            "По рекомендации": "Рекомендация",
+            "Поиск в интернете": "Поиск в интернете",
+            "Социальные сети": "Социальные сети",
+            "Чат или канал": "Чат или канал",
+        }
+        if text == "Пропустить":
+            context.user_data["guided"] = {"stage": "main"}
+            await message.reply_text("Хорошо. Если понадобится помощь, выберите пункт меню.",
+                                     reply_markup=_keyboard(context, _main_keyboard()))
+            return
+        if text == "Другое":
+            draft["stage"] = "source_other"
+            await message.reply_text("Напишите, пожалуйста, откуда узнали о компании. Это необязательно.",
+                                     reply_markup=_keyboard(context, [["Пропустить"]]))
+            return
+        source = source_values.get(text)
+        if source:
+            await context.application.bot_data["store"].set_user_source(user.id, source)
+            context.user_data["guided"] = {"stage": "main"}
+            await message.reply_text("Спасибо, учёл ваш ответ.",
+                                     reply_markup=_keyboard(context, _main_keyboard()))
+            return
+        await message.reply_text("Выберите вариант кнопкой или нажмите «Пропустить».",
+                                 reply_markup=_keyboard(context, [["По рекомендации", "Поиск в интернете"],
+                                                                ["Социальные сети", "Чат или канал"],
+                                                                ["Другое", "Пропустить"]]))
+        return
+
+    if stage == "source_other":
+        if text == "Пропустить":
+            context.user_data["guided"] = {"stage": "main"}
+            await message.reply_text("Хорошо. Если понадобится помощь, выберите пункт меню.",
+                                     reply_markup=_keyboard(context, _main_keyboard()))
+            return
+        if len(text) > 200:
+            await message.reply_text("Сократите ответ до 200 символов или нажмите «Пропустить».",
+                                     reply_markup=_keyboard(context, [["Пропустить"]]))
+            return
+        await context.application.bot_data["store"].set_user_source(user.id, text)
+        context.user_data["guided"] = {"stage": "main"}
+        await message.reply_text("Спасибо, учёл ваш ответ.",
+                                 reply_markup=_keyboard(context, _main_keyboard()))
         return
 
     if stage == "manager_request":
