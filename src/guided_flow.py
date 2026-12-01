@@ -42,6 +42,10 @@ def _section_keyboard() -> list[list[str]]:
     return [[name] for name in SECTIONS] + [[BACK]]
 
 
+def _faq_button(entry: dict[str, Any]) -> str:
+    return str(entry.get("button") or entry["question"][:60])
+
+
 def _order_keyboard(stage: str) -> list[list[str]]:
     if stage == "order_review":
         return [["Подтвердить заявку"], ["Изменить маршрут", "Изменить груз"],
@@ -113,7 +117,7 @@ async def _show_topics(message: Any, context: ContextTypes.DEFAULT_TYPE,
             reply_markup=_keyboard(context, _section_keyboard()),
         )
         return
-    rows = [[entry["question"][:60]] for entry in topics]
+    rows = [[_faq_button(entry)] for entry in topics]
     rows.append([BACK])
     await message.reply_text("Выберите вопрос:", reply_markup=_keyboard(context, rows))
 
@@ -297,7 +301,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                                  reply_markup=_keyboard(context, _main_keyboard()))
         return
     if text == BACK:
-        await _show_sections(message, context)
+        if stage == "sections":
+            context.user_data["guided"] = {"stage": "main"}
+            await message.reply_text("Выберите, что вас интересует:",
+                                     reply_markup=_keyboard(context, _main_keyboard()))
+        else:
+            await _show_sections(message, context)
         return
     if text == CALCULATE:
         await _begin_order(message, context)
@@ -315,7 +324,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif stage == "sections":
         candidates = list(SECTIONS)
     elif stage == "topics":
-        candidates = [entry["question"][:60]
+        candidates = [_faq_button(entry)
                       for entry in context.application.bot_data.get("faq", [])
                       if entry.get("category") == draft.get("section")]
     suggestion = get_close_matches(text, candidates, n=1, cutoff=0.78)
@@ -332,7 +341,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if stage == "topics":
         matches = [entry for entry in context.application.bot_data.get("faq", [])
                    if entry.get("category") == draft.get("section")
-                   and entry["question"][:60] == text]
+                   and _faq_button(entry) == text]
         if matches:
             await message.reply_text(
                 matches[0]["answer"],

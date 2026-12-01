@@ -455,6 +455,9 @@ def read_faq() -> list[dict[str, Any]]:
             raise ValueError(
                 f"FAQ entry {number}: category must be delivery, customs, services, or company"
             )
+        button = entry.get("button")
+        if button is not None and (not isinstance(button, str) or not button.strip() or len(button) > 60):
+            raise ValueError(f"FAQ entry {number}: button must be a non-empty label of at most 60 characters")
         if not isinstance(entry.get("synonyms", []), list):
             raise ValueError(f"FAQ entry {number}: synonyms must be an array")
     return entries

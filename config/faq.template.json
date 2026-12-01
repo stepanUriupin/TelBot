@@ -1,8 +1,9 @@
 [
   {
     "category": "delivery",
-    "question": "",
-    "answer": "",
+    "button": "Короткая подпись кнопки",
+    "question": "Вопрос клиента",
+    "answer": "Ответ и подсказка по меню",
     "synonyms": []
   }
 ]
