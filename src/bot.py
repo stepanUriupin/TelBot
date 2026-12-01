@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 import sqlite3
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -22,6 +23,7 @@ LOGS = ROOT / "logs"
 ENV_FILE = ROOT / ".env"
 DB_FILE = DATA / "bot.sqlite3"
 JSON_FILE = DATA / "data_export.json"
+EXPORT_INTERVAL_SECONDS = 60 * 60
 FAQ_FILE = ROOT / "config" / "faq.json"
 MESSAGES_FILE = ROOT / "config" / "messages.json"
 
@@ -85,6 +87,14 @@ def make_logger() -> logging.Logger:
 class Store:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
+        self._last_export = 0.0
+
+    def export_if_due(self, db: sqlite3.Connection, *, force: bool = False) -> None:
+        """Refresh the human-readable snapshot at most once per hour."""
+        now = time.monotonic()
+        if force or now - self._last_export >= EXPORT_INTERVAL_SECONDS:
+            self.export(db)
+            self._last_export = now
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(DB_FILE, timeout=30)
@@ -165,7 +175,7 @@ class Store:
                 db.execute("DROP TABLE users")
                 db.execute("ALTER TABLE users_new RENAME TO users")
             db.commit()
-            self.export(db)
+            self.export_if_due(db, force=True)
 
     async def initialize(self) -> None:
         async with self.lock:
@@ -203,7 +213,7 @@ class Store:
             first_start = cursor.rowcount == 1
             self.upsert_activity(db, user_id, username, "/start")
             db.commit()
-            self.export(db)
+            self.export_if_due(db)
             return first_start, now
 
     async def claim_first_start(self, user_id: int, username: str | None) -> tuple[bool, str]:
@@ -227,7 +237,7 @@ class Store:
                 (user_id,),
             )
             db.commit()
-            self.export(db)
+            self.export_if_due(db)
             return index
 
     async def next_repeat_start(self, user_id: int, variant_count: int) -> int:
@@ -240,7 +250,7 @@ class Store:
         with closing(self.connect()) as db:
             self.upsert_activity(db, user_id, username, last_message)
             db.commit()
-            self.export(db)
+            self.export_if_due(db)
 
     async def touch_activity(self, user_id: int, username: str | None,
                              last_message: str) -> None:
@@ -254,7 +264,7 @@ class Store:
                 phone=excluded.phone, username=excluded.username""",
                 (user.id, phone, user.username))
             db.commit()
-            self.export(db)
+            self.export_if_due(db)
 
     async def register(self, user: Any, phone: str) -> None:
         async with self.lock:
@@ -266,7 +276,7 @@ class Store:
                 (telegram_id, direction, text, created_at) VALUES (?, ?, ?, ?)""",
                 (user_id, direction, text, stamp()))
             db.commit()
-            self.export(db)
+            self.export_if_due(db)
 
     async def record(self, user_id: int, direction: str, text: str) -> None:
         async with self.lock:
@@ -410,8 +420,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         index = await store.next_repeat_start(user.id, len(variants))
         await reply(update, context, variants[index])
         return
-    logger.info("New user first start telegram_id=%s username=%s first_started_at=%s last_activity_at=%s last_message=%r",
-                user.id, user.username, started_at, started_at, "/start")
+    logger.info("New user first start telegram_id=%s username=%s first_started_at=%s",
+                user.id, user.username, started_at)
     await reply(update, context, messages["first_start"])
     if await store.exists(user.id):
         await reply(update, context, "Вы уже зарегистрированы. Задайте свой вопрос.")
@@ -434,8 +444,7 @@ async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         summary = "[non-text message]"
     store, logger = deps(context)
     await store.touch_activity(user.id, user.username, summary)
-    logger.info("User activity telegram_id=%s username=%s last_message=%r",
-                user.id, user.username, summary)
+    logger.debug("User activity telegram_id=%s username=%s", user.id, user.username)
 
 async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store, logger = deps(context)
@@ -467,8 +476,8 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await reply(update, context, answer)
         return
     await reply(update, context, "Пока не могу ответить. Передал вопрос менеджеру.")
-    logger.warning("Unknown question telegram_id=%s username=%s question=%r",
-                   user.id, user.username, message.text)
+    logger.warning("Unknown question received telegram_id=%s username=%s",
+                   user.id, user.username)
     request_id = await store.add_pending_question(
         user.id, user.username, user.full_name, message.text
     )

@@ -11,7 +11,7 @@
 
 MANAGER_CHAT_IDS is a JSON object mapping numeric chat IDs to usernames. Until it contains at least one entry, unknown questions are logged but no manager notification is sent. Each manager must send /start before notifications can be delivered.
 
-The bot uses Telegram polling and opens no local network port. SQLite is stored in data/bot.sqlite3. A full JSON snapshot is refreshed after each database change at data/data_export.json. Operational logs are written to logs/bot.log.
+The bot uses Telegram polling and opens no local network port. SQLite is stored in data/bot.sqlite3. SQLite is the source of truth. The human-readable JSON snapshot at data/data_export.json is refreshed at startup and at most once per hour while data changes, reducing repeated full-file writes. Operational logs are written to logs/bot.log; message text is kept out of routine logs.
 
 FAQ entries have question, answer, and optional synonyms fields. Matching ignores case and punctuation and checks whether a configured phrase occurs in the message.
 
