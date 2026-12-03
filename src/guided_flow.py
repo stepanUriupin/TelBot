@@ -124,8 +124,9 @@ async def _show_topics(message: Any, context: ContextTypes.DEFAULT_TYPE,
 
 async def _begin_order(message: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["guided"] = _new_order()
+    context.user_data["guided"]["stage"] = "shipment_response"
     await message.reply_text(
-        "Укажите город отправления и город доставки. Можно написать примерно; мы покажем введённые данные перед отправкой.",
+        context.application.bot_data["dialog"]["shipment_prompt"],
         reply_markup=_keyboard(context, [[SKIP]]),
     )
 
@@ -248,6 +249,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     draft = context.user_data.get("guided", {})
     stage = draft.get("stage", "main")
 
+    from bot import faq_matches, normalize
+    trigger = context.application.bot_data["dialog"]["calculate_trigger"]
+    if normalize(text) == normalize(trigger):
+        await _begin_order(message, context)
+        return
+    if await context.application.bot_data["store"].has_accepted_case(user.id):
+        return
+
     if stage == "fuzzy_confirm" and text in {MANAGER, MAIN}:
         draft["stage"] = draft.pop("return_stage", "main")
         stage = draft["stage"]
@@ -318,6 +327,35 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _show_topics(message, context, text)
         return
 
+    if stage not in {"route", "cargo", "details", "shipment_response", "phone",
+                     "order_review", "final_review", "source", "source_other",
+                     "manager_request"}:
+        import re
+        parts = [part.strip() for part in re.split(r"[,;\n]+|(?<=[.!?])\s+", text)
+                 if part.strip()]
+        answers: list[str] = []
+        unmatched: list[str] = []
+        for part in parts:
+            matches = faq_matches(part, context.application.bot_data.get("faq", []))
+            if matches:
+                for entry in matches:
+                    answer = str(entry["answer"])
+                    if answer not in answers:
+                        answers.append(answer)
+            else:
+                unmatched.append(part)
+        if answers or unmatched:
+            store = context.application.bot_data["store"]
+            case_id = await store.open_case_id(user.id)
+            for question in unmatched:
+                await store.log_unmatched(user.id, case_id, question, normalize(question))
+            response_parts = answers[:]
+            if unmatched:
+                response_parts.append(context.application.bot_data["dialog"]["unknown_fallback"])
+            await message.reply_text("\n\n".join(response_parts),
+                                     reply_markup=_keyboard(context, _main_keyboard()))
+            return
+
     candidates: list[str] = []
     if stage == "main":
         candidates = [CALCULATE, "Ответы на вопросы"]
@@ -350,6 +388,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         else:
             await message.reply_text("Выберите вопрос кнопкой или вызовите менеджера.",
                                      reply_markup=_keyboard(context, _section_keyboard()))
+        return
+
+    if stage == "shipment_response":
+        if text.casefold() != SKIP.casefold():
+            if len(text) > 2000:
+                await message.reply_text("Сократите ответ до 2000 символов, пожалуйста.",
+                                         reply_markup=_keyboard(context, [[SKIP]]))
+                return
+            draft["details"] = "Данные для расчёта: " + text
+        draft["stage"] = "order_review"
+        await _show_order_review(message, context, user, draft)
         return
 
     if stage in {"route", "cargo", "details"}:

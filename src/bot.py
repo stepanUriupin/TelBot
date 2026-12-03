@@ -26,6 +26,7 @@ JSON_FILE = DATA / "data_export.json"
 EXPORT_INTERVAL_SECONDS = 60 * 60
 FAQ_FILE = ROOT / "config" / "faq.json"
 MESSAGES_FILE = ROOT / "config" / "messages.json"
+DIALOG_FILE = ROOT / "config" / "dialog.json"
 
 
 def load_env() -> None:
@@ -152,6 +153,16 @@ class Store:
                 accepted_by INTEGER,
                 accepted_at TEXT,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS unmatched_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                case_id INTEGER,
+                original_text TEXT NOT NULL,
+                normalized_text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                llm_status TEXT NOT NULL DEFAULT 'disabled',
+                llm_answer TEXT,
+                review_status TEXT NOT NULL DEFAULT 'new')""")
             pending_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_questions)")}
             if "accepted_by" not in pending_columns:
                 db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_by INTEGER")
@@ -317,6 +328,43 @@ class Store:
                 self.add_pending_question_sync, user_id, username, display_name, question
             )
 
+    def log_unmatched_sync(self, user_id: int, case_id: int | None,
+                           original_text: str, normalized_text: str) -> None:
+        with closing(self.connect()) as db:
+            db.execute("""INSERT INTO unmatched_questions
+                (telegram_id, case_id, original_text, normalized_text, created_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                (user_id, case_id, original_text, normalized_text, stamp()))
+            db.commit()
+
+    async def log_unmatched(self, user_id: int, case_id: int | None,
+                            original_text: str, normalized_text: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(
+                self.log_unmatched_sync, user_id, case_id, original_text, normalized_text
+            )
+
+    def open_case_id_sync(self, user_id: int) -> int | None:
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT id FROM pending_questions
+                WHERE telegram_id=? AND status='pending' AND accepted_by IS NULL
+                ORDER BY id DESC LIMIT 1""", (user_id,)).fetchone()
+            return int(row["id"]) if row else None
+
+    async def open_case_id(self, user_id: int) -> int | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.open_case_id_sync, user_id)
+
+    def has_accepted_case_sync(self, user_id: int) -> bool:
+        with closing(self.connect()) as db:
+            return db.execute("""SELECT 1 FROM pending_questions
+                WHERE telegram_id=? AND status='pending' AND accepted_by IS NOT NULL
+                LIMIT 1""", (user_id,)).fetchone() is not None
+
+    async def has_accepted_case(self, user_id: int) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(self.has_accepted_case_sync, user_id)
+
     def create_lead_sync(self, user: Any, phone: str, card: str) -> int:
         with closing(self.connect()) as db:
             db.execute("""INSERT INTO users (telegram_id, phone, username) VALUES (?, ?, ?)
@@ -463,6 +511,29 @@ def read_faq() -> list[dict[str, Any]]:
     return entries
 
 
+def read_dialog() -> dict[str, str]:
+    data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
+    required = {"calculate_trigger", "shipment_prompt", "unknown_fallback"}
+    if not isinstance(data, dict) or any(
+        not isinstance(data.get(key), str) or not data[key].strip() for key in required
+    ):
+        raise ValueError("config/dialog.json must define calculate_trigger, shipment_prompt, and unknown_fallback")
+    return data
+
+
+def faq_matches(text: str, faq: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized = normalize(text)
+    matches = []
+    for entry in faq:
+        variants = [entry["question"], *entry.get("synonyms", [])]
+        if entry.get("button"):
+            variants.append(entry["button"])
+        if any((phrase := normalize(str(variant))) and phrase in normalized
+               for variant in variants):
+            matches.append(entry)
+    return matches
+
+
 def read_messages() -> dict[str, Any]:
     data = json.loads(MESSAGES_FILE.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -588,7 +659,8 @@ def main() -> None:
         logger.warning("No manager chat IDs configured; submitted requests will be saved but cannot be sent directly.")
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
-    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), manager_map=manager_map, messages=read_messages())
+    app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), dialog=read_dialog(),
+                        manager_map=manager_map, messages=read_messages())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", show_id))
     from manager_hud import manager_command

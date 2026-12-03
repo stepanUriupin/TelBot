@@ -139,6 +139,31 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.store.resolve_question(request_id))
         self.assertEqual(await self.store.pending_questions(), [])
 
+    async def test_unmatched_questions_are_saved_separately(self):
+        await self.store.initialize()
+        await self.store.log_unmatched(FakeUser.id, 17, "Редкий вопрос?", "редкий вопрос")
+        with closing(self.store.connect()) as db:
+            row = db.execute("SELECT * FROM unmatched_questions").fetchone()
+        self.assertEqual(row["telegram_id"], FakeUser.id)
+        self.assertEqual(row["case_id"], 17)
+        self.assertEqual(row["normalized_text"], "редкий вопрос")
+
+    async def test_manager_accepted_case_is_detected(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            FakeUser.id, FakeUser.username, "Test", "Тестовая заявка"
+        )
+        state, _ = await self.store.claim_question(request_id, 9001)
+        self.assertEqual(state, "claimed")
+        self.assertTrue(await self.store.has_accepted_case(FakeUser.id))
+
+    def test_faq_router_returns_multiple_intents(self):
+        entries = [
+            {"question": "Есть доставка?", "answer": "Доставка", "synonyms": []},
+            {"question": "Есть страховка?", "answer": "Страховка", "synonyms": []},
+        ]
+        self.assertEqual(len(bot.faq_matches("Есть доставка и есть страховка?", entries)), 2)
+
     def test_messages_config_has_manager_hud_copy(self):
         messages = bot.read_messages()
         self.assertIn("requests_button", messages["manager_hud"])

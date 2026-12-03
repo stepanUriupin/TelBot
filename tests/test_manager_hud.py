@@ -11,6 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 import bot
 from manager_hud import ACCEPT_REQUEST, REPLY_TO_USER, manager_command, manager_text
+from guided_flow import handle_text
 
 
 class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
@@ -28,6 +29,8 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
             application=SimpleNamespace(bot_data={
                 "store": self.store,
                 "messages": self.messages,
+                "dialog": bot.read_dialog(),
+                "faq": bot.read_faq(),
                 "manager_map": {self.manager_id: "@manager"},
             }),
             user_data={},
@@ -50,8 +53,14 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
 
         await bot.dispatch_text(update, self.context)
 
-        self.assertEqual(self.context.user_data["guided"]["stage"], "route")
-        self.assertIn("Укажите город отправления", message.reply_text.await_args.args[0])
+        self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
+        self.assertIn("откуда и куда", message.reply_text.await_args.args[0])
+
+    async def test_exact_tz_phrase_starts_calculation(self):
+        update, message = self.update(12, "Добрый день! Хочу получить бесплатный расчёт доставки")
+        await handle_text(update, self.context)
+        self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
+        self.assertIn("вес и объём", message.reply_text.await_args.args[0])
 
     async def test_non_manager_gets_configured_denial(self):
         update, message = self.update(12, "/manager")
