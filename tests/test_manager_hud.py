@@ -57,10 +57,44 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("откуда и куда", message.reply_text.await_args.args[0])
 
     async def test_exact_tz_phrase_starts_calculation(self):
+        await self.store.initialize()
         update, message = self.update(12, "Добрый день! Хочу получить бесплатный расчёт доставки")
         await handle_text(update, self.context)
         self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
         self.assertIn("вес и объём", message.reply_text.await_args.args[0])
+
+    async def test_accepted_request_keeps_faq_and_blocks_new_lead_until_closed(self):
+        await self.store.initialize()
+        request_id = await self.store.add_pending_question(
+            12, "customer", "Customer Name", "Заявка на расчёт"
+        )
+        state, _ = await self.store.claim_question(request_id, self.manager_id)
+        self.assertEqual(state, "claimed")
+
+        update, faq_message = self.update(12, "Из каких стран доставляете?")
+        await handle_text(update, self.context)
+        self.assertIn("Наши основные направления", faq_message.reply_text.await_args.args[0])
+
+        update, blocked_message = self.update(12, "Рассчитать доставку")
+        await handle_text(update, self.context)
+        self.assertIn("уже принята менеджером", blocked_message.reply_text.await_args.args[0])
+
+        update, _ = self.update(self.manager_id, "Мои заявки")
+        await manager_text(update, self.context)
+        self.assertEqual(self.context.user_data["manager_selecting_accepted"]["1"], request_id)
+        update, _ = self.update(self.manager_id, "1")
+        await manager_text(update, self.context)
+        update, close_message = self.update(
+            self.manager_id, self.messages["manager_hud"]["close_request_button"]
+        )
+        await manager_text(update, self.context)
+        self.assertIn("закрыта", close_message.reply_text.await_args.args[0])
+        self.assertFalse(await self.store.has_accepted_case(12))
+
+        update, reopened_message = self.update(12, "Рассчитать доставку")
+        await handle_text(update, self.context)
+        self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
+        self.assertIn("откуда и куда", reopened_message.reply_text.await_args.args[0])
 
     async def test_faq_answers_known_fragment_and_logs_unknown_fragment(self):
         await self.store.initialize()

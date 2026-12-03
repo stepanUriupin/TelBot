@@ -3,6 +3,7 @@ from telegram.ext import ContextTypes
 from telegram.error import TelegramError
 
 SELECTING_REQUEST = "manager_selecting_request"
+SELECTING_ACCEPTED = "manager_selecting_accepted"
 CURRENT_REQUEST = "manager_current_request"
 REPLYING_TO_USER = "manager_replying_to_user"
 ACCEPT_REQUEST = "Принять заявку"
@@ -13,11 +14,14 @@ def _messages(context: ContextTypes.DEFAULT_TYPE) -> dict[str, str]:
     return context.application.bot_data["messages"]["manager_hud"]
 
 
-def _request_actions(messages: dict[str, str]) -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        [[ACCEPT_REQUEST], [REPLY_TO_USER], [messages["requests_button"]]],
-        resize_keyboard=True,
-    )
+def _request_actions(messages: dict[str, str], *, accepted: bool = False) -> ReplyKeyboardMarkup:
+    rows = [[REPLY_TO_USER]]
+    if accepted:
+        rows.append([messages["close_request_button"]])
+    else:
+        rows.insert(0, [ACCEPT_REQUEST])
+    rows.extend([[messages["requests_button"]], [messages["my_requests_button"]]])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
 async def manager_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -30,10 +34,11 @@ async def manager_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     context.user_data.pop(SELECTING_REQUEST, None)
+    context.user_data.pop(SELECTING_ACCEPTED, None)
     context.user_data.pop(CURRENT_REQUEST, None)
     context.user_data.pop(REPLYING_TO_USER, None)
     keyboard = ReplyKeyboardMarkup(
-        [[messages["requests_button"]]], resize_keyboard=True
+        [[messages["requests_button"]], [messages["my_requests_button"]]], resize_keyboard=True
     )
     await message.reply_text(
         f"{messages['welcome']}\n\n{messages['requests_description']}",
@@ -56,6 +61,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         requests = await store.pending_questions()
         context.user_data.pop(CURRENT_REQUEST, None)
         context.user_data.pop(REPLYING_TO_USER, None)
+        context.user_data.pop(SELECTING_ACCEPTED, None)
         if not requests:
             context.user_data.pop(SELECTING_REQUEST, None)
             await message.reply_text(messages["requests_empty"])
@@ -94,6 +100,51 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(part)
         return
 
+    if text == messages["my_requests_button"]:
+        requests = await store.accepted_questions(user.id)
+        context.user_data.pop(CURRENT_REQUEST, None)
+        context.user_data.pop(REPLYING_TO_USER, None)
+        context.user_data.pop(SELECTING_REQUEST, None)
+        if not requests:
+            context.user_data.pop(SELECTING_ACCEPTED, None)
+            await message.reply_text(messages["my_requests_empty"])
+            return
+        context.user_data[SELECTING_ACCEPTED] = {
+            str(index): request["id"] for index, request in enumerate(requests, 1)
+        }
+        items = [messages["my_requests_header"]]
+        for index, request in enumerate(requests, 1):
+            items.append(messages["request_item"].format(
+                number=index,
+                display_name=request["display_name"],
+                username=request["username"] or "не указан",
+                telegram_id=request["telegram_id"],
+                question=request["question"][:1300],
+            ))
+        items.append(messages["select_prompt"])
+        await message.reply_text("\n\n".join(items))
+        return
+
+    if SELECTING_ACCEPTED in context.user_data:
+        selection = context.user_data[SELECTING_ACCEPTED]
+        question_id = selection.get(text)
+        if question_id is None:
+            await message.reply_text(messages["invalid_selection"])
+            return
+        request = await store.get_pending_question(question_id)
+        context.user_data.pop(SELECTING_ACCEPTED, None)
+        if request is None or request.get("accepted_by") != user.id:
+            await message.reply_text(messages["request_unavailable"])
+            return
+        context.user_data[CURRENT_REQUEST] = question_id
+        await message.reply_text(messages["reply_mode"].format(
+            display_name=request["display_name"],
+            username=request["username"] or "—",
+            telegram_id=request["telegram_id"],
+            question=request["question"][:1500],
+        ), reply_markup=_request_actions(messages, accepted=True))
+        return
+
     if SELECTING_REQUEST in context.user_data:
         selection = context.user_data[SELECTING_REQUEST]
         question_id = selection.get(text)
@@ -111,11 +162,42 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             username=request["username"] or "—",
             telegram_id=request["telegram_id"],
             question=request["question"][:1500],
-        ), reply_markup=_request_actions(messages))
+        ), reply_markup=_request_actions(
+            messages, accepted=request.get("accepted_by") == user.id
+        ))
         return
 
     question_id = context.user_data.get(CURRENT_REQUEST)
     if question_id is not None:
+        if text == messages["close_request_button"]:
+            request = await store.get_pending_question(question_id)
+            if request is None or request.get("accepted_by") != user.id:
+                context.user_data.pop(CURRENT_REQUEST, None)
+                await message.reply_text(messages["request_close_failed"])
+                return
+            closed = await store.close_accepted_question(question_id, user.id)
+            context.user_data.pop(CURRENT_REQUEST, None)
+            if not closed:
+                await message.reply_text(messages["request_close_failed"])
+                return
+            from guided_flow import CALCULATE, MANAGER
+            client_keyboard = ReplyKeyboardMarkup(
+                [[CALCULATE], ["Ответы на вопросы"], [MANAGER]], resize_keyboard=True
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=request["telegram_id"],
+                    text=messages["client_request_closed"],
+                    reply_markup=client_keyboard,
+                )
+            except TelegramError:
+                pass
+            await message.reply_text(
+                messages["request_closed"].format(request_id=question_id),
+                reply_markup=_request_actions(messages),
+            )
+            return
+
         if text == ACCEPT_REQUEST:
             result, request = await store.claim_question(question_id, user.id)
             if result == "claimed" and request:
@@ -138,7 +220,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     return
                 await message.reply_text(
                     "Заявка принята. Клиент получил уведомление.",
-                    reply_markup=_request_actions(messages),
+                    reply_markup=_request_actions(messages, accepted=True),
                 )
             elif result == "already_mine":
                 await message.reply_text("Вы уже приняли эту заявку.",
@@ -201,6 +283,10 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     await store.record(request["telegram_id"], "out", message.text)
-    await store.resolve_question(question_id)
+    accepted_by = request.get("accepted_by")
+    if accepted_by is None:
+        await store.resolve_question(question_id)
     context.user_data.pop(REPLYING_TO_USER, None)
-    await message.reply_text(messages["answer_sent"])
+    await message.reply_text(
+        messages["answer_sent_open"] if accepted_by == user.id else messages["answer_sent"]
+    )

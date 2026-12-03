@@ -393,6 +393,17 @@ class Store:
         async with self.lock:
             return await asyncio.to_thread(self.pending_questions_sync)
 
+    def accepted_questions_sync(self, manager_id: int) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute("""SELECT id, telegram_id,
+                username, display_name, question, created_at, accepted_by, accepted_at
+                FROM pending_questions WHERE status='pending' AND accepted_by=?
+                ORDER BY accepted_at, id""", (manager_id,))]
+
+    async def accepted_questions(self, manager_id: int) -> list[dict[str, Any]]:
+        async with self.lock:
+            return await asyncio.to_thread(self.accepted_questions_sync, manager_id)
+
     def get_pending_question_sync(self, question_id: int) -> dict[str, Any] | None:
         with closing(self.connect()) as db:
             row = db.execute("""SELECT id, telegram_id, username, display_name,
@@ -490,6 +501,20 @@ class Store:
         async with self.lock:
             return await asyncio.to_thread(self.resolve_question_sync, question_id)
 
+    def close_accepted_question_sync(self, question_id: int, manager_id: int) -> bool:
+        with closing(self.connect()) as db:
+            cursor = db.execute("""UPDATE pending_questions SET status='resolved'
+                WHERE id=? AND status='pending' AND accepted_by=?""",
+                (question_id, manager_id))
+            db.commit()
+            return cursor.rowcount == 1
+
+    async def close_accepted_question(self, question_id: int, manager_id: int) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.close_accepted_question_sync, question_id, manager_id
+            )
+
 def read_faq() -> list[dict[str, Any]]:
     entries = json.loads(FAQ_FILE.read_text(encoding="utf-8"))
     if not isinstance(entries, list):
@@ -513,7 +538,8 @@ def read_faq() -> list[dict[str, Any]]:
 
 def read_dialog() -> dict[str, str]:
     data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
-    required = {"calculate_trigger", "shipment_prompt", "unknown_fallback"}
+    required = {"calculate_trigger", "shipment_prompt", "unknown_fallback",
+                "active_request_message"}
     if not isinstance(data, dict) or any(
         not isinstance(data.get(key), str) or not data[key].strip() for key in required
     ):
@@ -554,6 +580,9 @@ def read_messages() -> dict[str, Any]:
         "requests_empty", "requests_header", "request_item", "select_prompt",
         "invalid_selection", "reply_mode", "answer_sent", "request_unavailable",
         "delivery_failed", "unknown_question_notification",
+        "my_requests_button", "my_requests_empty", "my_requests_header",
+        "close_request_button", "request_closed", "request_close_failed",
+        "answer_sent_open", "client_request_closed",
     }
     for key in required_hud_messages:
         if not isinstance(manager_hud.get(key), str) or not manager_hud[key].strip():
@@ -600,7 +629,8 @@ async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    for key in ("manager_selecting_request", "manager_current_request",
+    for key in ("manager_selecting_request", "manager_selecting_accepted",
+                "manager_current_request",
                 "manager_replying_to_user"):
         context.user_data.pop(key, None)
     from guided_flow import start_flow
@@ -612,13 +642,16 @@ async def dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user or not message or not message.text:
         return
     manager_states = (
-        "manager_selecting_request", "manager_current_request",
+        "manager_selecting_request", "manager_selecting_accepted",
+        "manager_current_request",
         "manager_replying_to_user",
     )
     is_manager = user.id in context.application.bot_data["manager_map"]
     is_in_manager_hud = any(key in context.user_data for key in manager_states)
-    manager_button = context.application.bot_data["messages"]["manager_hud"]["requests_button"]
-    if is_manager and (is_in_manager_hud or message.text.strip() == manager_button):
+    manager_messages = context.application.bot_data["messages"]["manager_hud"]
+    manager_buttons = {manager_messages["requests_button"],
+                       manager_messages["my_requests_button"]}
+    if is_manager and (is_in_manager_hud or message.text.strip() in manager_buttons):
         from manager_hud import manager_text
         await manager_text(update, context)
         return

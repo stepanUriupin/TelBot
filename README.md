@@ -19,6 +19,6 @@ Registration accepts only the user's own Telegram contact. A contact whose Teleg
 
 Greeting text is configured in config/messages.json. The first /start uses first_start; repeat /start messages are sent in order per user and cycle after the last entry. The sequence position is stored in SQLite.
 
-Managers whose Telegram IDs are listed in MANAGER_CHAT_IDS can open the manager menu with /manager. The menu lists unanswered questions; selecting a number opens a reply prompt, and the next message is sent to that user by the bot. Manager menu text is configured in config/messages.json under manager_hud.
+Managers whose Telegram IDs are listed in MANAGER_CHAT_IDS can open the manager menu with /manager. “Проверить запросы” lists new requests. After accepting one, the manager can find it under “Мои заявки”, reply to the client, and close it when work is complete. Sending a reply does not close an accepted request. Closing it restores the client's ability to start another request; FAQ remains available while the request is active. Manager menu text is configured in config/messages.json under manager_hud.
 
 After submitting an application, a client may optionally tell the bot how they found the company. The answer is stored in the user record and is not included in the manager card. Managers can accept a request in `/manager`; the client is notified with the configured manager username.

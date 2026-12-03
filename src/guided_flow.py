@@ -251,10 +251,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     from bot import faq_matches, normalize
     trigger = context.application.bot_data["dialog"]["calculate_trigger"]
+    has_active_request = await context.application.bot_data["store"].has_accepted_case(user.id)
     if normalize(text) == normalize(trigger):
-        await _begin_order(message, context)
-        return
-    if await context.application.bot_data["store"].has_accepted_case(user.id):
+        if has_active_request:
+            await message.reply_text(
+                context.application.bot_data["dialog"]["active_request_message"],
+                reply_markup=_keyboard(context, _main_keyboard()),
+            )
+        else:
+            await _begin_order(message, context)
         return
 
     if stage == "fuzzy_confirm" and text in {MANAGER, MAIN}:
@@ -318,7 +323,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await _show_sections(message, context)
         return
     if text == CALCULATE:
-        await _begin_order(message, context)
+        if has_active_request:
+            await message.reply_text(
+                context.application.bot_data["dialog"]["active_request_message"],
+                reply_markup=_keyboard(context, _main_keyboard()),
+            )
+        else:
+            await _begin_order(message, context)
         return
     if text == "Ответы на вопросы":
         await _show_sections(message, context)
@@ -327,9 +338,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _show_topics(message, context, text)
         return
 
-    if stage not in {"route", "cargo", "details", "shipment_response", "phone",
-                     "order_review", "final_review", "source", "source_other",
-                     "manager_request"}:
+    if has_active_request or stage not in {
+            "route", "cargo", "details", "shipment_response", "phone",
+            "order_review", "final_review", "source", "source_other",
+            "manager_request"}:
         import re
         parts = [part.strip() for part in re.split(r"[,;\n]+|(?<=[.!?])\s+", text)
                  if part.strip()]
