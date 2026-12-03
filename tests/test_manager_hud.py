@@ -62,6 +62,19 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
         self.assertIn("вес и объём", message.reply_text.await_args.args[0])
 
+    async def test_faq_answers_known_fragment_and_logs_unknown_fragment(self):
+        await self.store.initialize()
+        text = "Из каких стран доставляете? Сколько стоит доставка по лунному маршруту?"
+        update, message = self.update(12, text)
+        await handle_text(update, self.context)
+        response = message.reply_text.await_args.args[0]
+        self.assertIn("Наши основные направления", response)
+        self.assertIn(self.context.application.bot_data["dialog"]["unknown_fallback"], response)
+        with closing(self.store.connect()) as db:
+            rows = db.execute("SELECT original_text FROM unmatched_questions").fetchall()
+        self.assertEqual([row["original_text"] for row in rows],
+                         ["Сколько стоит доставка по лунному маршруту?"])
+
     async def test_non_manager_gets_configured_denial(self):
         update, message = self.update(12, "/manager")
         await manager_command(update, self.context)
