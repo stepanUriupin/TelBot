@@ -182,7 +182,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 return
             from guided_flow import CALCULATE, MANAGER
             client_keyboard = ReplyKeyboardMarkup(
-                [[CALCULATE], ["Ответы на вопросы"], [MANAGER]], resize_keyboard=True
+                [[CALCULATE], [MANAGER]], resize_keyboard=True
             )
             try:
                 await context.bot.send_message(

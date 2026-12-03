@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 import bot
 from manager_hud import ACCEPT_REQUEST, REPLY_TO_USER, manager_command, manager_text
-from guided_flow import handle_text
+from guided_flow import handle_text, start_flow
 
 
 class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +62,23 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         await handle_text(update, self.context)
         self.assertEqual(self.context.user_data["guided"]["stage"], "shipment_response")
         self.assertIn("вес и объём", message.reply_text.await_args.args[0])
+
+    async def test_start_keyboard_has_no_faq_navigation_button(self):
+        update, message = self.update(12, "/start")
+        await start_flow(update, self.context)
+        keyboard = message.reply_text.await_args.kwargs["reply_markup"].keyboard
+        labels = [button.text for row in keyboard for button in row]
+        self.assertIn("Рассчитать доставку", labels)
+        self.assertNotIn("Ответы на вопросы", labels)
+
+    async def test_old_faq_menu_button_only_explains_free_text(self):
+        await self.store.initialize()
+        update, message = self.update(12, "Ответы на вопросы")
+        await handle_text(update, self.context)
+        self.assertIn("Задайте вопрос сообщением", message.reply_text.await_args.args[0])
+        keyboard = message.reply_text.await_args.kwargs["reply_markup"].keyboard
+        labels = [button.text for row in keyboard for button in row]
+        self.assertNotIn("Ответы на вопросы", labels)
 
     async def test_accepted_request_keeps_faq_and_blocks_new_lead_until_closed(self):
         await self.store.initialize()

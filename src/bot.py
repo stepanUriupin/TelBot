@@ -528,9 +528,6 @@ def read_faq() -> list[dict[str, Any]]:
             raise ValueError(
                 f"FAQ entry {number}: category must be delivery, customs, services, or company"
             )
-        button = entry.get("button")
-        if button is not None and (not isinstance(button, str) or not button.strip() or len(button) > 60):
-            raise ValueError(f"FAQ entry {number}: button must be a non-empty label of at most 60 characters")
         if not isinstance(entry.get("synonyms", []), list):
             raise ValueError(f"FAQ entry {number}: synonyms must be an array")
     return entries
@@ -539,7 +536,7 @@ def read_faq() -> list[dict[str, Any]]:
 def read_dialog() -> dict[str, str]:
     data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
     required = {"calculate_trigger", "shipment_prompt", "unknown_fallback",
-                "active_request_message"}
+                "active_request_message", "start_message", "faq_text_hint"}
     if not isinstance(data, dict) or any(
         not isinstance(data.get(key), str) or not data[key].strip() for key in required
     ):
@@ -552,8 +549,6 @@ def faq_matches(text: str, faq: list[dict[str, Any]]) -> list[dict[str, Any]]:
     matches = []
     for entry in faq:
         variants = [entry["question"], *entry.get("synonyms", [])]
-        if entry.get("button"):
-            variants.append(entry["button"])
         if any((phrase := normalize(str(variant))) and phrase in normalized
                for variant in variants):
             matches.append(entry)

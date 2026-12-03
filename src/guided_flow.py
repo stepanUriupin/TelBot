@@ -14,14 +14,6 @@ SKIP = "Пока не знаю"
 SEND = "Отправить менеджеру"
 EDIT = "Изменить заявку"
 
-SECTIONS = {
-    "Доставка и направления": "delivery",
-    "Таможня и документы": "customs",
-    "Дополнительные услуги": "services",
-    "О компании": "company",
-}
-
-
 def _keyboard(context: ContextTypes.DEFAULT_TYPE, rows: list[list[str]] | None = None,
               *, contact: bool = False) -> ReplyKeyboardMarkup:
     stage = context.user_data.get("guided", {}).get("stage")
@@ -35,15 +27,7 @@ def _keyboard(context: ContextTypes.DEFAULT_TYPE, rows: list[list[str]] | None =
 
 
 def _main_keyboard() -> list[list[str]]:
-    return [[CALCULATE], ["Ответы на вопросы"]]
-
-
-def _section_keyboard() -> list[list[str]]:
-    return [[name] for name in SECTIONS] + [[BACK]]
-
-
-def _faq_button(entry: dict[str, Any]) -> str:
-    return str(entry.get("button") or entry["question"][:60])
+    return [[CALCULATE]]
 
 
 def _order_keyboard(stage: str) -> list[list[str]]:
@@ -93,33 +77,9 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     context.user_data.pop("guided", None)
     context.user_data["guided"] = {"stage": "main"}
     await message.reply_text(
-        "Здравствуйте! Выберите, что вас интересует.",
+        context.application.bot_data["dialog"]["start_message"],
         reply_markup=_keyboard(context, _main_keyboard()),
     )
-
-
-async def _show_sections(message: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data["guided"] = {"stage": "sections"}
-    await message.reply_text(
-        "Выберите тему:", reply_markup=_keyboard(context, _section_keyboard())
-    )
-
-
-async def _show_topics(message: Any, context: ContextTypes.DEFAULT_TYPE,
-                       section_name: str) -> None:
-    section_key = SECTIONS[section_name]
-    topics = [entry for entry in context.application.bot_data.get("faq", [])
-              if entry.get("category") == section_key]
-    context.user_data["guided"] = {"stage": "topics", "section": section_key}
-    if not topics:
-        await message.reply_text(
-            "Ответы по этой теме пока готовятся. Можно выбрать другую тему или вызвать менеджера.",
-            reply_markup=_keyboard(context, _section_keyboard()),
-        )
-        return
-    rows = [[_faq_button(entry)] for entry in topics]
-    rows.append([BACK])
-    await message.reply_text("Выберите вопрос:", reply_markup=_keyboard(context, rows))
 
 
 async def _begin_order(message: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -274,21 +234,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             stage = previous_stage
         elif text in {"Нет, выбрать кнопкой", "Нет"}:
             draft["stage"] = previous_stage
-            if previous_stage == "sections":
-                await message.reply_text("Выберите тему кнопкой:",
-                                         reply_markup=_keyboard(context, _section_keyboard()))
-            elif previous_stage == "topics":
-                section_name = next(
-                    (name for name, key in SECTIONS.items()
-                     if key == draft.get("section")), None
-                )
-                if section_name:
-                    await _show_topics(message, context, section_name)
-                else:
-                    await _show_sections(message, context)
-            else:
-                await message.reply_text("Выберите пункт кнопкой:",
-                                         reply_markup=_keyboard(context, _main_keyboard()))
+            await message.reply_text("Выберите действие кнопкой:",
+                                     reply_markup=_keyboard(context, _main_keyboard()))
             return
         else:
             await message.reply_text("Подтвердите предложенный вариант кнопкой.",
@@ -311,16 +258,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if text == MAIN:
         context.user_data["guided"] = {"stage": "main"}
-        await message.reply_text("Выберите, что вас интересует:",
+        await message.reply_text(context.application.bot_data["dialog"]["start_message"],
                                  reply_markup=_keyboard(context, _main_keyboard()))
         return
     if text == BACK:
-        if stage == "sections":
-            context.user_data["guided"] = {"stage": "main"}
-            await message.reply_text("Выберите, что вас интересует:",
-                                     reply_markup=_keyboard(context, _main_keyboard()))
-        else:
-            await _show_sections(message, context)
+        context.user_data["guided"] = {"stage": "main"}
+        await message.reply_text(context.application.bot_data["dialog"]["start_message"],
+                                 reply_markup=_keyboard(context, _main_keyboard()))
         return
     if text == CALCULATE:
         if has_active_request:
@@ -332,10 +276,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await _begin_order(message, context)
         return
     if text == "Ответы на вопросы":
-        await _show_sections(message, context)
-        return
-    if text in SECTIONS:
-        await _show_topics(message, context, text)
+        await message.reply_text(context.application.bot_data["dialog"]["faq_text_hint"],
+                                 reply_markup=_keyboard(context, _main_keyboard()))
         return
 
     if has_active_request or stage not in {
@@ -370,13 +312,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     candidates: list[str] = []
     if stage == "main":
-        candidates = [CALCULATE, "Ответы на вопросы"]
-    elif stage == "sections":
-        candidates = list(SECTIONS)
-    elif stage == "topics":
-        candidates = [_faq_button(entry)
-                      for entry in context.application.bot_data.get("faq", [])
-                      if entry.get("category") == draft.get("section")]
+        candidates = [CALCULATE]
     suggestion = get_close_matches(text, candidates, n=1, cutoff=0.78)
     if suggestion and suggestion[0].casefold() != text.casefold():
         draft["return_stage"] = stage
@@ -386,20 +322,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"Похоже, вы выбрали «{suggestion[0]}». Верно?",
             reply_markup=_keyboard(context, [["Да, верно"], ["Нет, выбрать кнопкой"]]),
         )
-        return
-
-    if stage == "topics":
-        matches = [entry for entry in context.application.bot_data.get("faq", [])
-                   if entry.get("category") == draft.get("section")
-                   and _faq_button(entry) == text]
-        if matches:
-            await message.reply_text(
-                matches[0]["answer"],
-                reply_markup=_keyboard(context, [[CALCULATE], ["Ответы на вопросы"]]),
-            )
-        else:
-            await message.reply_text("Выберите вопрос кнопкой или вызовите менеджера.",
-                                     reply_markup=_keyboard(context, _section_keyboard()))
         return
 
     if stage == "shipment_response":
@@ -529,11 +451,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await _final_review(message, context, user, draft)
         return
 
-    if stage == "topics":
-        return
     if not stage or stage == "main":
         await message.reply_text(
-            "Выберите тему кнопкой или вызовите менеджера.",
+            context.application.bot_data["dialog"]["faq_text_hint"],
             reply_markup=_keyboard(context, _main_keyboard()),
         )
         return

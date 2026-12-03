@@ -178,6 +178,12 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.answer_for("какой статус заказа", faq), "Нашли")
         self.assertIsNone(bot.answer_for("другой вопрос", faq))
 
+    def test_faq_config_has_no_button_labels_or_section_prompts(self):
+        faq = bot.read_faq()
+        self.assertTrue(all("button" not in entry for entry in faq))
+        self.assertTrue(all("выберите нужный раздел меню" not in entry["answer"].casefold()
+                            for entry in faq))
+
 
 if __name__ == "__main__":
     unittest.main()
