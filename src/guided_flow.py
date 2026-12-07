@@ -8,6 +8,9 @@ from telegram.ext import ContextTypes
 
 MAIN = "Главное меню"
 CALCULATE = "Рассчитать доставку"
+ABOUT = "О компании"
+MAKE_REQUEST = "Оформить заявку"
+ASK_QUESTION = "Задать вопрос"
 MANAGER = "Вызвать менеджера"
 BACK = "Назад"
 SKIP = "Пока не знаю"
@@ -27,7 +30,15 @@ def _keyboard(context: ContextTypes.DEFAULT_TYPE, rows: list[list[str]] | None =
 
 
 def _main_keyboard() -> list[list[str]]:
-    return [[CALCULATE]]
+    return [[CALCULATE], [ABOUT]]
+
+
+def _about_keyboard() -> list[list[str]]:
+    return [[MAKE_REQUEST], [ASK_QUESTION]]
+
+
+def _question_keyboard() -> list[list[str]]:
+    return [[MAKE_REQUEST]]
 
 
 def _order_keyboard(stage: str) -> list[list[str]]:
@@ -266,7 +277,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text(context.application.bot_data["dialog"]["start_message"],
                                  reply_markup=_keyboard(context, _main_keyboard()))
         return
-    if text == CALCULATE:
+    if text == ABOUT:
+        context.user_data["guided"] = {"stage": "about_company"}
+        about_message = context.application.bot_data["company"]["about_message"]
+        await message.reply_text(
+            about_message,
+            reply_markup=_keyboard(context, _about_keyboard()),
+        )
+        return
+    if text == ASK_QUESTION:
+        context.user_data["guided"] = {"stage": "faq"}
+        await message.reply_text(
+            context.application.bot_data["dialog"]["faq_text_hint"],
+            reply_markup=_keyboard(context, _question_keyboard()),
+        )
+        return
+    if text in {CALCULATE, MAKE_REQUEST}:
         if has_active_request:
             await message.reply_text(
                 context.application.bot_data["dialog"]["active_request_message"],
@@ -275,15 +301,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         else:
             await _begin_order(message, context)
         return
-    if text == "Ответы на вопросы":
-        await message.reply_text(context.application.bot_data["dialog"]["faq_text_hint"],
-                                 reply_markup=_keyboard(context, _main_keyboard()))
-        return
-
-    if has_active_request or stage not in {
-            "route", "cargo", "details", "shipment_response", "phone",
-            "order_review", "final_review", "source", "source_other",
-            "manager_request"}:
+    if has_active_request or stage == "faq":
         import re
         parts = [part.strip() for part in re.split(r"[,;\n]+|(?<=[.!?])\s+", text)
                  if part.strip()]
@@ -301,18 +319,65 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if answers or unmatched:
             store = context.application.bot_data["store"]
             case_id = await store.open_case_id(user.id)
+            unmatched_ids = []
             for question in unmatched:
-                await store.log_unmatched(user.id, case_id, question, normalize(question))
+                question_id = await store.log_unmatched(
+                    user.id, case_id, question, normalize(question)
+                )
+                unmatched_ids.append(question_id)
             response_parts = answers[:]
             if unmatched:
-                response_parts.append(context.application.bot_data["dialog"]["unknown_fallback"])
+                llm_config = context.application.bot_data["llm_config"]
+                api_key = context.application.bot_data["openai_api_key"]
+                if llm_config["enabled"] and api_key:
+                    from llm_fallback import LLMAPIError, answer_question
+                    try:
+                        llm_result = await answer_question(
+                            api_key=api_key,
+                            config=llm_config,
+                            knowledge=context.application.bot_data["knowledge"],
+                            faq=context.application.bot_data.get("faq", []),
+                            question="\n".join(unmatched),
+                        )
+                        llm_answer = llm_result.answer
+                        status = llm_result.status
+                        diagnostics = llm_result.diagnostics
+                    except LLMAPIError as exc:
+                        context.application.bot_data["logger"].warning(
+                            "LLM API request failed; status=%s",
+                            exc.diagnostics.get("http_status", "connection_error"),
+                        )
+                        llm_answer, status = None, "api_error"
+                        diagnostics = exc.diagnostics
+                    except Exception as exc:
+                        context.application.bot_data["logger"].warning(
+                            "LLM request failed (%s)", type(exc).__name__
+                        )
+                        llm_answer, status = None, "internal_error"
+                        diagnostics = {"exception_type": type(exc).__name__}
+                    for question_id in unmatched_ids:
+                        await store.update_unmatched_result(
+                            question_id, status, llm_answer, diagnostics
+                        )
+                    if llm_answer:
+                        response_parts.append(llm_answer)
+                    else:
+                        response_parts.append(
+                            context.application.bot_data["dialog"]["unknown_fallback"]
+                        )
+                else:
+                    for question_id in unmatched_ids:
+                        await store.update_unmatched_result(question_id, "disabled", None)
+                    response_parts.append(
+                        context.application.bot_data["dialog"]["unknown_fallback"]
+                    )
             await message.reply_text("\n\n".join(response_parts),
-                                     reply_markup=_keyboard(context, _main_keyboard()))
+                                     reply_markup=_keyboard(context, _question_keyboard()))
             return
 
     candidates: list[str] = []
     if stage == "main":
-        candidates = [CALCULATE]
+        candidates = [CALCULATE, ABOUT]
     suggestion = get_close_matches(text, candidates, n=1, cutoff=0.78)
     if suggestion and suggestion[0].casefold() != text.casefold():
         draft["return_stage"] = stage
@@ -453,7 +518,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if not stage or stage == "main":
         await message.reply_text(
-            context.application.bot_data["dialog"]["faq_text_hint"],
+            context.application.bot_data["dialog"]["start_message"],
             reply_markup=_keyboard(context, _main_keyboard()),
         )
         return

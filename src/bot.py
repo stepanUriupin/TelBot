@@ -24,6 +24,7 @@ LOGS = ROOT / "logs"
 ENV_FILE = ROOT / ".env"
 DB_FILE = DATA / "bot.sqlite3"
 JSON_FILE = DATA / "data_export.json"
+UNMATCHED_LOG_FILE = LOGS / "unmatched_questions.jsonl"
 EXPORT_INTERVAL_SECONDS = 60 * 60
 FAQ_FILE = ROOT / "config" / "faq.json"
 MESSAGES_FILE = ROOT / "config" / "messages.json"
@@ -164,6 +165,8 @@ class Store:
                 llm_status TEXT NOT NULL DEFAULT 'disabled',
                 llm_answer TEXT,
                 review_status TEXT NOT NULL DEFAULT 'new')""")
+            db.execute("""CREATE TABLE IF NOT EXISTS app_migrations (
+                migration_key TEXT PRIMARY KEY, completed_at TEXT NOT NULL)""")
             pending_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_questions)")}
             if "accepted_by" not in pending_columns:
                 db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_by INTEGER")
@@ -205,7 +208,44 @@ class Store:
                 db.execute("DROP TABLE users")
                 db.execute("ALTER TABLE users_new RENAME TO users")
             db.commit()
+            self.migrate_unmatched_log_sync(db)
             self.export_if_due(db, force=True)
+
+    def append_unmatched_log_sync(self, event: dict[str, Any]) -> None:
+        LOGS.mkdir(exist_ok=True)
+        log = logging.getLogger("stepan_bot.unmatched")
+        if not log.handlers:
+            handler = RotatingFileHandler(
+                UNMATCHED_LOG_FILE, maxBytes=5_000_000, backupCount=3,
+                encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            log.addHandler(handler)
+            log.setLevel(logging.INFO)
+            log.propagate = False
+        log.info(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+
+    def migrate_unmatched_log_sync(self, db: sqlite3.Connection) -> None:
+        migration_key = "unmatched_questions_jsonl_v1"
+        if db.execute(
+            "SELECT 1 FROM app_migrations WHERE migration_key=?", (migration_key,)
+        ).fetchone():
+            return
+
+        rows = [dict(row) for row in db.execute(
+            "SELECT * FROM unmatched_questions ORDER BY id"
+        )]
+        LOGS.mkdir(exist_ok=True)
+        temp = UNMATCHED_LOG_FILE.with_suffix(".jsonl.tmp")
+        lines = [json.dumps(
+            {"event": "historical_import", **row},
+            ensure_ascii=False, separators=(",", ":"),
+        ) for row in rows]
+        temp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        temp.replace(UNMATCHED_LOG_FILE)
+        db.execute("INSERT INTO app_migrations (migration_key, completed_at) VALUES (?, ?)",
+                   (migration_key, stamp()))
+        db.commit()
 
     async def initialize(self) -> None:
         async with self.lock:
@@ -330,19 +370,49 @@ class Store:
             )
 
     def log_unmatched_sync(self, user_id: int, case_id: int | None,
-                           original_text: str, normalized_text: str) -> None:
+                           original_text: str, normalized_text: str) -> int:
         with closing(self.connect()) as db:
-            db.execute("""INSERT INTO unmatched_questions
-                (telegram_id, case_id, original_text, normalized_text, created_at)
-                VALUES (?, ?, ?, ?, ?)""",
+            cursor = db.execute("""INSERT INTO unmatched_questions
+                (telegram_id, case_id, original_text, normalized_text, created_at, llm_status)
+                VALUES (?, ?, ?, ?, ?, 'pending')""",
                 (user_id, case_id, original_text, normalized_text, stamp()))
+            question_id = int(cursor.lastrowid)
+            row = db.execute("SELECT * FROM unmatched_questions WHERE id=?",
+                             (question_id,)).fetchone()
             db.commit()
+            self.append_unmatched_log_sync({"event": "question_received", **dict(row)})
+            return question_id
 
     async def log_unmatched(self, user_id: int, case_id: int | None,
-                            original_text: str, normalized_text: str) -> None:
+                            original_text: str, normalized_text: str) -> int:
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.log_unmatched_sync, user_id, case_id, original_text, normalized_text
+            )
+
+    def update_unmatched_result_sync(self, question_id: int, status: str,
+                                     answer: str | None,
+                                     diagnostics: dict[str, Any] | None = None) -> None:
+        with closing(self.connect()) as db:
+            db.execute("""UPDATE unmatched_questions
+                SET llm_status=?, llm_answer=? WHERE id=?""",
+                (status, answer, question_id))
+            row = db.execute("SELECT * FROM unmatched_questions WHERE id=?",
+                             (question_id,)).fetchone()
+            db.commit()
+            if row:
+                self.append_unmatched_log_sync({
+                    "event": "llm_result", **dict(row),
+                    "llm_diagnostics": diagnostics or {},
+                })
+
+    async def update_unmatched_result(self, question_id: int, status: str,
+                                      answer: str | None,
+                                      diagnostics: dict[str, Any] | None = None) -> None:
         async with self.lock:
             await asyncio.to_thread(
-                self.log_unmatched_sync, user_id, case_id, original_text, normalized_text
+                self.update_unmatched_result_sync, question_id, status, answer,
+                diagnostics,
             )
 
     def open_case_id_sync(self, user_id: int) -> int | None:
@@ -550,6 +620,15 @@ def read_dialog() -> dict[str, str]:
     return data
 
 
+def read_company() -> dict[str, str]:
+    path = ROOT / "config" / "company.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    message = data.get("about_message") if isinstance(data, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("config/company.json must define a non-empty about_message")
+    return {"about_message": message.strip()}
+
+
 def faq_matches(text: str, faq: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = normalize(text)
     normalized = re.sub(r"\bсколько будет стоить\b|\bсколько стоит\b", "стоимость", normalized)
@@ -737,12 +816,22 @@ def main() -> None:
         raise SystemExit("Set BOT_TOKEN in .env (see .env.example).")
     manager_map = parse_manager_map(os.getenv("MANAGER_CHAT_IDS", "{}"))
     logger = make_logger()
+    from llm_fallback import load_llm_config, load_knowledge
+    llm_config = load_llm_config()
+    knowledge = load_knowledge()
     if not manager_map:
         logger.warning("No manager chat IDs configured; submitted requests will be saved but cannot be sent directly.")
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), dialog=read_dialog(),
-                        manager_map=manager_map, messages=read_messages())
+                        manager_map=manager_map, messages=read_messages(),
+                        company=read_company(),
+                        llm_config=llm_config, knowledge=knowledge,
+                        openai_api_key=os.getenv("OPENAI_API_KEY", "").strip())
+    if llm_config["enabled"] and not app.bot_data["openai_api_key"]:
+        logger.warning("LLM fallback enabled but OPENAI_API_KEY is not configured")
+    elif llm_config["enabled"]:
+        logger.info("LLM fallback enabled; model=%s", llm_config["model"])
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", show_id))
     from manager_hud import manager_command
