@@ -174,6 +174,12 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("застраховать груз", insurance[0]["synonyms"])
         self.assertEqual(bot.faq_matches("Сколько стоит?", faq), [])
 
+    def test_two_keyword_alias_beats_overlapping_single_keyword(self):
+        faq = bot.read_faq()
+        matches = bot.faq_matches("Агенты Китай", faq)
+        self.assertEqual(len(matches), 1)
+        self.assertIn("агенты китай", matches[0]["synonyms"])
+
     def test_faq_synonyms_are_one_or_two_keywords(self):
         faq = bot.read_faq()
         for entry in faq:

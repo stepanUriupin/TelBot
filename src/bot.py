@@ -599,14 +599,19 @@ def faq_matches(text: str, faq: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 groups.append(words)
         return groups
 
-    matches = []
+    scored_matches: list[tuple[int, dict[str, Any]]] = []
     for index, entry in enumerate(faq):
-        if any(len(group) in (1, 2) and all(
+        matched_scores = [len(group) for group in keyword_groups(entry)
+                          if len(group) in (1, 2) and all(
             any(token_matches(token, keyword) for token in text_tokens)
             for keyword in group
-        ) for group in keyword_groups(entry)):
-            matches.append(entry)
-    return matches
+        )]
+        if matched_scores:
+            scored_matches.append((max(matched_scores), entry))
+    if not scored_matches:
+        return []
+    best_score = max(score for score, _ in scored_matches)
+    return [entry for score, entry in scored_matches if score == best_score]
 
 
 def read_messages() -> dict[str, Any]:
