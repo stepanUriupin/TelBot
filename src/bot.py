@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from difflib import SequenceMatcher
 import json
 import logging
 import os
@@ -530,6 +531,11 @@ def read_faq() -> list[dict[str, Any]]:
             )
         if not isinstance(entry.get("synonyms", []), list):
             raise ValueError(f"FAQ entry {number}: synonyms must be an array")
+        for alias in entry.get("synonyms", []):
+            if not isinstance(alias, str) or not 1 <= len(normalize(alias).split()) <= 2:
+                raise ValueError(
+                    f"FAQ entry {number}: each synonym must contain one or two keywords"
+                )
     return entries
 
 
@@ -546,11 +552,59 @@ def read_dialog() -> dict[str, str]:
 
 def faq_matches(text: str, faq: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = normalize(text)
-    matches = []
+    normalized = re.sub(r"\bсколько будет стоить\b|\bсколько стоит\b", "стоимость", normalized)
+    text_tokens = normalized.split()
+
+    def token_matches(query_token: str, keyword: str) -> bool:
+        if query_token == keyword:
+            return True
+        return (len(query_token) >= 4 and len(keyword) >= 4
+                and query_token[0] == keyword[0]
+                and SequenceMatcher(None, query_token, keyword).ratio() >= 0.8)
+
+    stopwords = {
+        "а", "без", "бы", "вам", "вас", "в", "во", "вы", "где", "для",
+        "до", "его", "ее", "если", "есть", "же", "за", "и", "из", "или",
+        "им", "как", "какая", "какие", "какой", "когда", "ли", "мне", "мы",
+        "на", "над", "нам", "наш", "наша", "не", "но", "о", "об", "от",
+        "по", "под", "при", "про", "с", "со", "так", "то", "у", "что",
+        "чем", "эта", "это", "этот", "я", "мой", "моя", "можно", "нужны",
+        "нужен", "нужна", "работаете", "работает", "возите", "делаете",
+        "сколько", "стоит", "быстрее", "только", "сможете", "ваш", "ваша",
+    }
+
+    question_words_by_entry = []
     for entry in faq:
-        variants = [entry["question"], *entry.get("synonyms", [])]
-        if any((phrase := normalize(str(variant))) and phrase in normalized
-               for variant in variants):
+        words = set()
+        for clause in re.split(r"[?!.;]+", str(entry.get("question", ""))):
+            words.update(word for word in normalize(clause).split()
+                         if word not in stopwords)
+        words.update(word for alias in entry.get("synonyms", [])
+                     for word in normalize(str(alias)).split())
+        question_words_by_entry.append(words)
+    owners: dict[str, int] = {}
+    all_keywords = set().union(*question_words_by_entry) if question_words_by_entry else set()
+    for word in all_keywords:
+        owners[word] = sum(
+            any(token_matches(word, other) for other in entry_words)
+            for entry_words in question_words_by_entry
+        )
+
+    def keyword_groups(entry: dict[str, Any]) -> list[list[str]]:
+        groups = [normalize(str(alias)).split()
+                  for alias in entry.get("synonyms", [])]
+        for clause in re.split(r"[?!.;]+", str(entry.get("question", ""))):
+            words = [word for word in normalize(clause).split() if word not in stopwords]
+            if len(words) == 2 or (len(words) == 1 and owners.get(words[0]) == 1):
+                groups.append(words)
+        return groups
+
+    matches = []
+    for index, entry in enumerate(faq):
+        if any(len(group) in (1, 2) and all(
+            any(token_matches(token, keyword) for token in text_tokens)
+            for keyword in group
+        ) for group in keyword_groups(entry)):
             matches.append(entry)
     return matches
 
@@ -587,13 +641,8 @@ def read_messages() -> dict[str, Any]:
 
 
 def answer_for(text: str, faq: list[dict[str, Any]]) -> str | None:
-    normalized = normalize(text)
-    for entry in faq:
-        for variant in [entry["question"], *entry.get("synonyms", [])]:
-            phrase = normalize(str(variant))
-            if phrase and phrase in normalized:
-                return str(entry["answer"])
-    return None
+    matches = faq_matches(text, faq)
+    return str(matches[0]["answer"]) if matches else None
 
 
 def contact_keyboard() -> ReplyKeyboardMarkup:

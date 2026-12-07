@@ -115,7 +115,7 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_faq_answers_known_fragment_and_logs_unknown_fragment(self):
         await self.store.initialize()
-        text = "Из каких стран доставляете? Сколько стоит доставка по лунному маршруту?"
+        text = "Из каких стран доставляете? Что случится с Луной?"
         update, message = self.update(12, text)
         await handle_text(update, self.context)
         response = message.reply_text.await_args.args[0]
@@ -124,7 +124,7 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         with closing(self.store.connect()) as db:
             rows = db.execute("SELECT original_text FROM unmatched_questions").fetchall()
         self.assertEqual([row["original_text"] for row in rows],
-                         ["Сколько стоит доставка по лунному маршруту?"])
+                         ["Что случится с Луной?"])
 
     async def test_non_manager_gets_configured_denial(self):
         update, message = self.update(12, "/manager")

@@ -13,7 +13,7 @@ MANAGER_CHAT_IDS is a JSON object mapping numeric chat IDs to usernames. Until i
 
 The bot uses Telegram polling and opens no local network port. SQLite is stored in data/bot.sqlite3. SQLite is the source of truth. The human-readable JSON snapshot at data/data_export.json is refreshed at startup and at most once per hour while data changes, reducing repeated full-file writes. Operational logs are written to logs/bot.log; message text is kept out of routine logs.
 
-FAQ entries have category, question, answer, and optional synonyms fields. Categories are delivery, customs, services, and company. Clients ask FAQ questions as free text; there are no buttons for browsing FAQ sections or individual answers. The calculation button starts the guided request flow. A request is reviewed and edited by the client before contact details are collected and it is sent to managers. Registration is created only on submission.
+FAQ entries have category, question, answer, and optional synonyms fields. Each synonym is one or two key terms; word order does not matter, and longer terms tolerate small spelling or ending differences. Categories are delivery, customs, services, and company. Clients ask FAQ questions as free text; there are no buttons for browsing FAQ sections or individual answers. The calculation button starts the guided request flow. A request is reviewed and edited by the client before contact details are collected and it is sent to managers. Registration is created only on submission.
 
 Registration accepts only the user's own Telegram contact. A contact whose Telegram user ID differs from the sender is rejected.
 

@@ -164,6 +164,23 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(bot.faq_matches("Есть доставка и есть страховка?", entries)), 2)
 
+    def test_faq_router_matches_short_keywords_and_handles_typos(self):
+        faq = bot.read_faq()
+        delivery = bot.faq_matches("Сколько стоит доставка?", faq)
+        insurance = bot.faq_matches("Сколько стоит страховак груза?", faq)
+        self.assertEqual(len(delivery), 1)
+        self.assertIn("минимум по весу", delivery[0]["question"])
+        self.assertEqual(len(insurance), 1)
+        self.assertIn("застраховать груз", insurance[0]["synonyms"])
+        self.assertEqual(bot.faq_matches("Сколько стоит?", faq), [])
+
+    def test_faq_synonyms_are_one_or_two_keywords(self):
+        faq = bot.read_faq()
+        for entry in faq:
+            for alias in entry["synonyms"]:
+                self.assertIn(len(bot.normalize(alias).split()), (1, 2))
+                self.assertEqual(bot.faq_matches(alias, faq), [entry])
+
     def test_messages_config_has_manager_hud_copy(self):
         messages = bot.read_messages()
         self.assertIn("requests_button", messages["manager_hud"])
