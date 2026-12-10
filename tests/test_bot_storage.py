@@ -32,19 +32,12 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
 
-    async def test_start_activity_registration_and_json_export(self):
+    async def test_activity_registration_and_json_export(self):
         await self.store.initialize()
-        first, first_time = await self.store.claim_first_start(FakeUser.id, FakeUser.username)
-        second, second_time = await self.store.claim_first_start(FakeUser.id, FakeUser.username)
-        self.assertTrue(first)
-        self.assertFalse(second)
-        self.assertEqual(first_time, second_time)
-
         await self.store.touch_activity(
             FakeUser.id, FakeUser.username, "последнее тестовое сообщение"
         )
         await self.store.register(FakeUser(), "+79990000000")
-        await self.store.record(FakeUser.id, "in", "последнее тестовое сообщение")
         await self.store.initialize()  # Startup performs the documented forced export.
 
         with closing(sqlite3.connect(bot.DB_FILE)) as db:
@@ -57,7 +50,6 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
 
         export = json.loads(bot.JSON_FILE.read_text(encoding="utf-8"))
         activity = export["activity"][0]
-        self.assertEqual(activity["first_started_at"], first_time)
         self.assertEqual(activity["last_message"], "последнее тестовое сообщение")
         self.assertEqual(activity["username"], FakeUser.username)
         self.assertEqual(export["users"][0]["telegram_id"], FakeUser.id)
@@ -72,16 +64,10 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
                 direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
-            db.execute("""CREATE TABLE start_visitors (
-                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL)""")
             db.execute(
                 "INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)",
                 (9, "+70000000000", "legacy", "Legacy",
                  "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
-            )
-            db.execute(
-                "INSERT INTO start_visitors VALUES (?, ?)",
-                (9, "2026-01-01T00:00:00+00:00"),
             )
             db.commit()
 
@@ -118,7 +104,7 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
         managers = bot.parse_manager_map('{"1990706617":"@fevyral"}')
         self.assertEqual(managers, {1990706617: "@fevyral"})
 
-    async def test_pending_questions_can_be_listed_and_resolved(self):
+    async def test_pending_questions_can_be_listed_and_inspected(self):
         await self.store.initialize()
         request_id = await self.store.add_pending_question(
             42, "customer", "Customer Name", "Где мой заказ?"
@@ -135,9 +121,7 @@ class BotStorageTests(unittest.IsolatedAsyncioTestCase):
              "accepted_by": None, "accepted_at": None},
         )
 
-        self.assertTrue(await self.store.resolve_question(request_id))
-        self.assertFalse(await self.store.resolve_question(request_id))
-        self.assertEqual(await self.store.pending_questions(), [])
+        self.assertEqual(len(await self.store.pending_questions()), 1)
 
     async def test_unmatched_questions_are_saved_separately(self):
         await self.store.initialize()

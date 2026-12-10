@@ -5,9 +5,7 @@ from telegram.error import TelegramError
 SELECTING_REQUEST = "manager_selecting_request"
 SELECTING_ACCEPTED = "manager_selecting_accepted"
 CURRENT_REQUEST = "manager_current_request"
-REPLYING_TO_USER = "manager_replying_to_user"
 ACCEPT_REQUEST = "Принять заявку"
-REPLY_TO_USER = "Ответить клиенту"
 
 
 def _messages(context: ContextTypes.DEFAULT_TYPE) -> dict[str, str]:
@@ -15,11 +13,8 @@ def _messages(context: ContextTypes.DEFAULT_TYPE) -> dict[str, str]:
 
 
 def _request_actions(messages: dict[str, str], *, accepted: bool = False) -> ReplyKeyboardMarkup:
-    rows = [[REPLY_TO_USER]]
-    if accepted:
-        rows.append([messages["close_request_button"]])
-    else:
-        rows.insert(0, [ACCEPT_REQUEST])
+    rows = ([[messages["close_request_button"]]] if accepted
+            else [[ACCEPT_REQUEST]])
     rows.extend([[messages["requests_button"]], [messages["my_requests_button"]]])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -36,7 +31,6 @@ async def manager_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.user_data.pop(SELECTING_REQUEST, None)
     context.user_data.pop(SELECTING_ACCEPTED, None)
     context.user_data.pop(CURRENT_REQUEST, None)
-    context.user_data.pop(REPLYING_TO_USER, None)
     keyboard = ReplyKeyboardMarkup(
         [[messages["requests_button"]], [messages["my_requests_button"]]], resize_keyboard=True
     )
@@ -60,7 +54,6 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if text == messages["requests_button"]:
         requests = await store.pending_questions()
         context.user_data.pop(CURRENT_REQUEST, None)
-        context.user_data.pop(REPLYING_TO_USER, None)
         context.user_data.pop(SELECTING_ACCEPTED, None)
         if not requests:
             context.user_data.pop(SELECTING_REQUEST, None)
@@ -103,7 +96,6 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if text == messages["my_requests_button"]:
         requests = await store.accepted_questions(user.id)
         context.user_data.pop(CURRENT_REQUEST, None)
-        context.user_data.pop(REPLYING_TO_USER, None)
         context.user_data.pop(SELECTING_REQUEST, None)
         if not requests:
             context.user_data.pop(SELECTING_ACCEPTED, None)
@@ -137,7 +129,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(messages["request_unavailable"])
             return
         context.user_data[CURRENT_REQUEST] = question_id
-        await message.reply_text(messages["reply_mode"].format(
+        await message.reply_text(messages["request_card"].format(
             display_name=request["display_name"],
             username=request["username"] or "—",
             telegram_id=request["telegram_id"],
@@ -157,7 +149,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(messages["request_unavailable"])
             return
         context.user_data[CURRENT_REQUEST] = question_id
-        await message.reply_text(messages["reply_mode"].format(
+        await message.reply_text(messages["request_card"].format(
             display_name=request["display_name"],
             username=request["username"] or "—",
             telegram_id=request["telegram_id"],
@@ -224,7 +216,7 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 )
             elif result == "already_mine":
                 await message.reply_text("Вы уже приняли эту заявку.",
-                                         reply_markup=_request_actions(messages))
+                                         reply_markup=_request_actions(messages, accepted=True))
             elif result == "already_claimed" and request:
                 accepted_name = manager_map.get(request["accepted_by"], "другой менеджер")
                 await message.reply_text(
@@ -239,54 +231,14 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 await message.reply_text(messages["request_unavailable"])
             return
 
-        if text == REPLY_TO_USER:
-            request = await store.get_pending_question(question_id)
-            if request is None:
-                context.user_data.pop(CURRENT_REQUEST, None)
-                await message.reply_text(messages["request_unavailable"])
-                return
-            if request.get("accepted_by") not in (None, user.id):
-                accepted_name = manager_map.get(request["accepted_by"], "другой менеджер")
-                await message.reply_text(f"Заявку уже принял {accepted_name}.")
-                return
+        request = await store.get_pending_question(question_id)
+        if request is None:
             context.user_data.pop(CURRENT_REQUEST, None)
-            context.user_data[REPLYING_TO_USER] = question_id
-            await message.reply_text(
-                f"Напишите ответ для {request['display_name']} одним сообщением."
-            )
+            await message.reply_text(messages["request_unavailable"])
             return
-
+        accepted = request.get("accepted_by") == user.id
         await message.reply_text(
-            "Выберите «Принять заявку» или «Ответить клиенту».",
-            reply_markup=_request_actions(messages),
+            "Выберите действие на клавиатуре.",
+            reply_markup=_request_actions(messages, accepted=accepted),
         )
         return
-
-    question_id = context.user_data.get(REPLYING_TO_USER)
-    if question_id is None:
-        return
-    request = await store.get_pending_question(question_id)
-    if request is None:
-        context.user_data.pop(REPLYING_TO_USER, None)
-        await message.reply_text(messages["request_unavailable"])
-        return
-    if request.get("accepted_by") not in (None, user.id):
-        accepted_name = manager_map.get(request["accepted_by"], "другой менеджер")
-        context.user_data.pop(REPLYING_TO_USER, None)
-        await message.reply_text(f"Заявку уже принял {accepted_name}.")
-        return
-
-    try:
-        await context.bot.send_message(chat_id=request["telegram_id"], text=message.text)
-    except TelegramError:
-        await message.reply_text(messages["delivery_failed"])
-        return
-
-    await store.record(request["telegram_id"], "out", message.text)
-    accepted_by = request.get("accepted_by")
-    if accepted_by is None:
-        await store.resolve_question(question_id)
-    context.user_data.pop(REPLYING_TO_USER, None)
-    await message.reply_text(
-        messages["answer_sent_open"] if accepted_by == user.id else messages["answer_sent"]
-    )

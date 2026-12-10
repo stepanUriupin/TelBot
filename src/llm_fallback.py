@@ -40,11 +40,29 @@ def load_llm_config() -> dict[str, Any]:
         raise ValueError("config/llm.json needs non-empty instructions")
     if not isinstance(config.get("max_output_tokens"), int):
         raise ValueError("config/llm.json needs an integer max_output_tokens")
+    for key in ("max_question_chars", "per_user_requests_per_minute",
+                "per_user_requests_per_day", "answer_cache_hours",
+                "no_answer_cache_minutes"):
+        if not isinstance(config.get(key), int) or config[key] < 1:
+            raise ValueError(f"config/llm.json needs a positive integer {key}")
     return config
 
 
 def load_knowledge() -> str:
     return KNOWLEDGE_FILE.read_text(encoding="utf-8").strip()
+
+
+def make_cache_key(*, question: str, config: dict[str, Any],
+                   knowledge: str, faq: list[dict[str, Any]]) -> str:
+    cache_material = json.dumps({
+        "question": question,
+        "model": config["model"],
+        "reasoning_effort": config.get("reasoning_effort", "none"),
+        "instructions": config["instructions"],
+        "faq": faq,
+        "knowledge": knowledge,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
 
 
 def _extract_text(response: dict[str, Any]) -> str:

@@ -5,12 +5,11 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from telegram.error import TelegramError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 import bot
-from manager_hud import ACCEPT_REQUEST, REPLY_TO_USER, manager_command, manager_text
+from manager_hud import ACCEPT_REQUEST, manager_command, manager_text
 from guided_flow import handle_text, start_flow
 
 
@@ -133,7 +132,7 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
             self.messages["manager_hud"]["unauthorized"]
         )
 
-    async def test_manager_can_select_and_send_answer(self):
+    async def test_manager_cannot_send_free_form_client_messages(self):
         await self.store.initialize()
         request_id = await self.store.add_pending_question(
             42, "customer", "Customer Name", "Где мой заказ?"
@@ -150,26 +149,17 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
 
         update, selection_message = self.update(self.manager_id, "1")
         await manager_text(update, self.context)
-        self.assertIn("Карточка клиента", selection_message.reply_text.await_args.args[0])
+        self.assertIn("Карточка заявки", selection_message.reply_text.await_args.args[0])
+        keyboard = selection_message.reply_text.await_args.kwargs["reply_markup"].keyboard
+        labels = [button.text for row in keyboard for button in row]
+        self.assertIn(ACCEPT_REQUEST, labels)
+        self.assertNotIn("Ответить клиенту", labels)
 
-        update, prompt_message = self.update(self.manager_id, REPLY_TO_USER)
+        update, reply_message = self.update(self.manager_id, "Ваш заказ уже отправлен.")
         await manager_text(update, self.context)
-        self.assertIn("Напишите ответ", prompt_message.reply_text.await_args.args[0])
-
-        update, answer_message = self.update(self.manager_id, "Ваш заказ уже отправлен.")
-        await manager_text(update, self.context)
-        self.context.bot.send_message.assert_awaited_once_with(
-            chat_id=42, text="Ваш заказ уже отправлен."
-        )
-        self.assertEqual(await self.store.pending_questions(), [])
-        with closing(bot.Store().connect()) as db:
-            sent_answer = db.execute(
-                "SELECT telegram_id, direction, text FROM messages"
-            ).fetchone()
-        self.assertEqual(tuple(sent_answer), (42, "out", "Ваш заказ уже отправлен."))
-        answer_message.reply_text.assert_awaited_once_with(
-            self.messages["manager_hud"]["answer_sent"]
-        )
+        self.context.bot.send_message.assert_not_awaited()
+        self.assertEqual(len(await self.store.pending_questions()), 1)
+        reply_message.reply_text.assert_awaited_once()
 
     async def test_manager_acceptance_notifies_client_and_claims_request(self):
         await self.store.initialize()
@@ -193,24 +183,6 @@ class ManagerHudTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.store.get_pending_question(request_id))["accepted_by"], self.manager_id)
         self.assertIn("Клиент получил уведомление", accepted_message.reply_text.await_args.args[0])
-
-    async def test_failed_delivery_keeps_request_open_for_retry(self):
-        await self.store.initialize()
-        request_id = await self.store.add_pending_question(
-            42, "customer", "Customer Name", "Где мой заказ?"
-        )
-        self.context.user_data["manager_replying_to_user"] = request_id
-        self.context.bot.send_message.side_effect = TelegramError("delivery failed")
-        update, answer_message = self.update(self.manager_id, "Попробуйте позже.")
-
-        await manager_text(update, self.context)
-
-        self.assertIn("manager_replying_to_user", self.context.user_data)
-        self.assertEqual(len(await self.store.pending_questions()), 1)
-        answer_message.reply_text.assert_awaited_once_with(
-            self.messages["manager_hud"]["delivery_failed"]
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

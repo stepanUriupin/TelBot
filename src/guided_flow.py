@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from difflib import get_close_matches
+import re
 from typing import Any
 
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
@@ -12,7 +13,6 @@ ABOUT = "О компании"
 MAKE_REQUEST = "Оформить заявку"
 ASK_QUESTION = "Задать вопрос"
 MANAGER = "Вызвать менеджера"
-BACK = "Назад"
 SKIP = "Пока не знаю"
 SEND = "Отправить менеджеру"
 EDIT = "Изменить заявку"
@@ -39,6 +39,19 @@ def _about_keyboard() -> list[list[str]]:
 
 def _question_keyboard() -> list[list[str]]:
     return [[MAKE_REQUEST]]
+
+
+def _low_signal_reason(text: str) -> str | None:
+    words = re.findall(r"[a-zа-я]+", text.casefold().replace("ё", "е"))
+    if not words:
+        return "no_letters"
+    if len(words) == 1 and len(words[0]) < 3:
+        return "too_short"
+    if len(words) >= 3 and len(set(words)) == 1:
+        return "repeated_word"
+    if len(words) == 1 and len(set(words[0])) == 1 and len(words[0]) >= 4:
+        return "repeated_character"
+    return None
 
 
 def _order_keyboard(stage: str) -> list[list[str]]:
@@ -272,11 +285,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text(context.application.bot_data["dialog"]["start_message"],
                                  reply_markup=_keyboard(context, _main_keyboard()))
         return
-    if text == BACK:
-        context.user_data["guided"] = {"stage": "main"}
-        await message.reply_text(context.application.bot_data["dialog"]["start_message"],
-                                 reply_markup=_keyboard(context, _main_keyboard()))
-        return
     if text == ABOUT:
         context.user_data["guided"] = {"stage": "about_company"}
         about_message = context.application.bot_data["company"]["about_message"]
@@ -318,62 +326,148 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 unmatched.append(part)
         if answers or unmatched:
             store = context.application.bot_data["store"]
-            case_id = await store.open_case_id(user.id)
-            unmatched_ids = []
-            for question in unmatched:
-                question_id = await store.log_unmatched(
-                    user.id, case_id, question, normalize(question)
-                )
-                unmatched_ids.append(question_id)
+            valid_unknown: list[str] = []
             response_parts = answers[:]
-            if unmatched:
+            has_answer = bool(answers)
+            for question in unmatched:
+                reason = _low_signal_reason(question)
+                if reason:
+                    await store.log_guard_event_once(
+                        user.id, "filtered_low_signal", reason, question
+                    )
+                else:
+                    valid_unknown.append(question)
+
+            if unmatched and len(valid_unknown) < len(unmatched):
+                response_parts.append(
+                    context.application.bot_data["dialog"]["low_signal_message"]
+                )
+
+            if valid_unknown:
                 llm_config = context.application.bot_data["llm_config"]
-                api_key = context.application.bot_data["openai_api_key"]
-                if llm_config["enabled"] and api_key:
-                    from llm_fallback import LLMAPIError, answer_question
-                    try:
-                        llm_result = await answer_question(
-                            api_key=api_key,
-                            config=llm_config,
-                            knowledge=context.application.bot_data["knowledge"],
-                            faq=context.application.bot_data.get("faq", []),
-                            question="\n".join(unmatched),
+                llm_question = "\n".join(valid_unknown)
+                if len(llm_question) > llm_config["max_question_chars"]:
+                    await store.log_guard_event_once(
+                        user.id, "filtered_low_signal", "question_too_long", llm_question
+                    )
+                    response_parts.append(
+                        context.application.bot_data["dialog"]["question_too_long_message"]
+                    )
+                else:
+                    faq = context.application.bot_data.get("faq", [])
+                    knowledge = context.application.bot_data["knowledge"]
+                    api_key = context.application.bot_data["openai_api_key"]
+                    llm_answer = None
+                    status = "disabled"
+                    diagnostics: dict[str, Any] = {}
+                    should_store_questions = True
+
+                    if llm_config["enabled"] and api_key:
+                        from llm_fallback import LLMAPIError, answer_question, make_cache_key
+                        cache_key = make_cache_key(
+                            question=normalize(llm_question), config=llm_config,
+                            knowledge=knowledge, faq=faq,
                         )
-                        llm_answer = llm_result.answer
-                        status = llm_result.status
-                        diagnostics = llm_result.diagnostics
-                    except LLMAPIError as exc:
-                        context.application.bot_data["logger"].warning(
-                            "LLM API request failed; status=%s",
-                            exc.diagnostics.get("http_status", "connection_error"),
-                        )
-                        llm_answer, status = None, "api_error"
-                        diagnostics = exc.diagnostics
-                    except Exception as exc:
-                        context.application.bot_data["logger"].warning(
-                            "LLM request failed (%s)", type(exc).__name__
-                        )
-                        llm_answer, status = None, "internal_error"
-                        diagnostics = {"exception_type": type(exc).__name__}
-                    for question_id in unmatched_ids:
-                        await store.update_unmatched_result(
-                            question_id, status, llm_answer, diagnostics
-                        )
-                    if llm_answer:
+                        cached = await store.get_llm_cache(cache_key)
+                        if cached:
+                            llm_answer = cached["answer"]
+                            status = cached["status"]
+                            diagnostics = {**cached["diagnostics"], "cache_hit": True}
+                            should_store_questions = False
+                            await store.log_cached_llm_result_once(
+                                user.id, status, llm_answer, diagnostics, llm_question
+                            )
+                        else:
+                            allowed, limit_type, retry_after = await store.claim_llm_slot(
+                                user.id,
+                                llm_config["per_user_requests_per_minute"],
+                                llm_config["per_user_requests_per_day"],
+                            )
+                            if not allowed:
+                                status = "rate_limited"
+                                diagnostics = {
+                                    "limit_type": limit_type,
+                                    "retry_after_seconds": retry_after,
+                                }
+                                should_store_questions = False
+                                await store.log_guard_event_once(
+                                    user.id, "llm_rate_limited", limit_type or "unknown",
+                                    llm_question,
+                                )
+                                message_key = ("llm_rate_limit_daily" if limit_type == "daily"
+                                               else "llm_rate_limit_minute")
+                                response_parts.append(
+                                    context.application.bot_data["dialog"][message_key]
+                                )
+                            else:
+                                try:
+                                    llm_result = await answer_question(
+                                        api_key=api_key,
+                                        config=llm_config,
+                                        knowledge=knowledge,
+                                        faq=faq,
+                                        question=llm_question,
+                                    )
+                                    llm_answer = llm_result.answer
+                                    status = llm_result.status
+                                    diagnostics = {**llm_result.diagnostics, "cache_hit": False}
+                                    if status in {"answered", "no_answer"}:
+                                        ttl = (llm_config["answer_cache_hours"] * 3600
+                                               if status == "answered" else
+                                               llm_config["no_answer_cache_minutes"] * 60)
+                                        await store.set_llm_cache(
+                                            cache_key, status, llm_answer, diagnostics, ttl
+                                        )
+                                except LLMAPIError as exc:
+                                    context.application.bot_data["logger"].warning(
+                                        "LLM API request failed; status=%s",
+                                        exc.diagnostics.get("http_status", "connection_error"),
+                                    )
+                                    status = "api_error"
+                                    diagnostics = exc.diagnostics
+                                except Exception as exc:
+                                    context.application.bot_data["logger"].warning(
+                                        "LLM request failed (%s)", type(exc).__name__
+                                    )
+                                    status = "internal_error"
+                                    diagnostics = {"exception_type": type(exc).__name__}
+
+                    if should_store_questions:
+                        case_id = await store.open_case_id(user.id)
+                        unmatched_ids = []
+                        for question in valid_unknown:
+                            question_id = await store.log_unmatched(
+                                user.id, case_id, question, normalize(question)
+                            )
+                            unmatched_ids.append(question_id)
+                        for question_id in unmatched_ids:
+                            await store.update_unmatched_result(
+                                question_id, status, llm_answer, diagnostics
+                            )
+
+                    if status == "rate_limited":
+                        pass
+                    elif llm_answer:
                         response_parts.append(llm_answer)
+                        has_answer = True
                     else:
                         response_parts.append(
                             context.application.bot_data["dialog"]["unknown_fallback"]
                         )
-                else:
-                    for question_id in unmatched_ids:
-                        await store.update_unmatched_result(question_id, "disabled", None)
-                    response_parts.append(
-                        context.application.bot_data["dialog"]["unknown_fallback"]
-                    )
+            if has_answer:
+                response_parts.append(
+                    context.application.bot_data["messages"]["faq_followup"]
+                )
             await message.reply_text("\n\n".join(response_parts),
                                      reply_markup=_keyboard(context, _question_keyboard()))
             return
+
+    if stage == "about_company":
+        await message.reply_text(
+            context.application.bot_data["dialog"]["question_mode_required"],
+            reply_markup=_keyboard(context, _about_keyboard()),
+        )
+        return
 
     candidates: list[str] = []
     if stage == "main":

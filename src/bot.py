@@ -9,12 +9,12 @@ import os
 import re
 import time
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.error import InvalidToken
 
@@ -110,11 +110,9 @@ class Store:
         )]
         messages = [dict(row) for row in db.execute("SELECT * FROM messages ORDER BY id")]
         activity = [dict(row) for row in db.execute("""
-            SELECT a.telegram_id, a.username, s.first_started_at, s.repeat_start_count,
-                   a.last_activity_at, a.last_message
+            SELECT telegram_id, username, last_activity_at, last_message
             FROM user_activity AS a
-            LEFT JOIN start_visitors AS s USING (telegram_id)
-            ORDER BY a.telegram_id
+            ORDER BY telegram_id
         """)]
         payload = {"exported_at": stamp(), "users": users, "messages": messages,
                    "activity": activity}
@@ -133,13 +131,6 @@ class Store:
                 direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
                 text TEXT NOT NULL, created_at TEXT NOT NULL,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS start_visitors (
-                telegram_id INTEGER PRIMARY KEY, first_started_at TEXT NOT NULL,
-                repeat_start_count INTEGER NOT NULL DEFAULT 0)""")
-            start_columns = {row["name"] for row in db.execute("PRAGMA table_info(start_visitors)")}
-            if "repeat_start_count" not in start_columns:
-                db.execute("""ALTER TABLE start_visitors
-                    ADD COLUMN repeat_start_count INTEGER NOT NULL DEFAULT 0""")
             db.execute("""CREATE TABLE IF NOT EXISTS user_activity (
                 telegram_id INTEGER PRIMARY KEY, username TEXT,
                 last_activity_at TEXT NOT NULL, last_message TEXT)""")
@@ -167,6 +158,23 @@ class Store:
                 review_status TEXT NOT NULL DEFAULT 'new')""")
             db.execute("""CREATE TABLE IF NOT EXISTS app_migrations (
                 migration_key TEXT PRIMARY KEY, completed_at TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS llm_user_limits (
+                telegram_id INTEGER PRIMARY KEY,
+                minute_bucket INTEGER NOT NULL,
+                minute_count INTEGER NOT NULL,
+                day_key TEXT NOT NULL,
+                day_count INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS llm_answer_cache (
+                cache_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                answer TEXT,
+                diagnostics_json TEXT NOT NULL,
+                expires_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS llm_guard_log_windows (
+                telegram_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                minute_bucket INTEGER NOT NULL,
+                PRIMARY KEY (telegram_id, event_type, minute_bucket))""")
             pending_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_questions)")}
             if "accepted_by" not in pending_columns:
                 db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_by INTEGER")
@@ -182,17 +190,11 @@ class Store:
                     INTEGER NOT NULL DEFAULT 0""")
                 columns.add("source_asked")
             if "registered_at" in columns:
-                db.execute("""INSERT OR IGNORE INTO start_visitors
-                    (telegram_id, first_started_at)
-                    SELECT telegram_id, registered_at FROM users""")
                 last_seen = "last_seen" if "last_seen" in columns else "registered_at"
                 db.execute(f"""INSERT OR IGNORE INTO user_activity
                     (telegram_id, username, last_activity_at, last_message)
                     SELECT telegram_id, username, {last_seen}, NULL FROM users""")
             else:
-                db.execute("""INSERT OR IGNORE INTO start_visitors
-                    (telegram_id, first_started_at)
-                    SELECT telegram_id, ? FROM users""", (stamp(),))
                 db.execute("""INSERT OR IGNORE INTO user_activity
                     (telegram_id, username, last_activity_at, last_message)
                     SELECT telegram_id, username, ?, NULL FROM users""", (stamp(),))
@@ -251,15 +253,6 @@ class Store:
         async with self.lock:
             await asyncio.to_thread(self.initialize_sync)
 
-    def exists_sync(self, user_id: int) -> bool:
-        with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM users WHERE telegram_id=?",
-                              (user_id,)).fetchone() is not None
-
-    async def exists(self, user_id: int) -> bool:
-        async with self.lock:
-            return await asyncio.to_thread(self.exists_sync, user_id)
-
     def upsert_activity(self, db: sqlite3.Connection, user_id: int,
                         username: str | None, last_message: str) -> None:
         now = stamp()
@@ -273,48 +266,6 @@ class Store:
             (user_id, username, now, last_message))
         db.execute("UPDATE users SET username=? WHERE telegram_id=?", (username, user_id))
 
-    def claim_first_start_sync(self, user_id: int, username: str | None) -> tuple[bool, str]:
-        now = stamp()
-        with closing(self.connect()) as db:
-            cursor = db.execute(
-                "INSERT OR IGNORE INTO start_visitors (telegram_id, first_started_at) VALUES (?, ?)",
-                (user_id, now),
-            )
-            first_start = cursor.rowcount == 1
-            self.upsert_activity(db, user_id, username, "/start")
-            db.commit()
-            self.export_if_due(db)
-            return first_start, now
-
-    async def claim_first_start(self, user_id: int, username: str | None) -> tuple[bool, str]:
-        async with self.lock:
-            return await asyncio.to_thread(self.claim_first_start_sync, user_id, username)
-
-    def next_repeat_start_sync(self, user_id: int, variant_count: int) -> int:
-        if variant_count <= 0:
-            raise ValueError("At least one repeat-start message is required")
-        with closing(self.connect()) as db:
-            row = db.execute(
-                "SELECT repeat_start_count FROM start_visitors WHERE telegram_id=?",
-                (user_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"No first /start record for Telegram ID {user_id}")
-            index = row["repeat_start_count"] % variant_count
-            db.execute(
-                "UPDATE start_visitors SET repeat_start_count=repeat_start_count+1 "
-                "WHERE telegram_id=?",
-                (user_id,),
-            )
-            db.commit()
-            self.export_if_due(db)
-            return index
-
-    async def next_repeat_start(self, user_id: int, variant_count: int) -> int:
-        async with self.lock:
-            return await asyncio.to_thread(
-                self.next_repeat_start_sync, user_id, variant_count
-            )
     def touch_activity_sync(self, user_id: int, username: str | None,
                             last_message: str) -> None:
         with closing(self.connect()) as db:
@@ -339,18 +290,6 @@ class Store:
     async def register(self, user: Any, phone: str) -> None:
         async with self.lock:
             await asyncio.to_thread(self.register_sync, user, phone)
-
-    def record_sync(self, user_id: int, direction: str, text: str) -> None:
-        with closing(self.connect()) as db:
-            db.execute("""INSERT INTO messages
-                (telegram_id, direction, text, created_at) VALUES (?, ?, ?, ?)""",
-                (user_id, direction, text, stamp()))
-            db.commit()
-            self.export_if_due(db)
-
-    async def record(self, user_id: int, direction: str, text: str) -> None:
-        async with self.lock:
-            await asyncio.to_thread(self.record_sync, user_id, direction, text)
 
     def add_pending_question_sync(self, user_id: int, username: str | None,
                                   display_name: str, question: str) -> int:
@@ -401,10 +340,13 @@ class Store:
                              (question_id,)).fetchone()
             db.commit()
             if row:
-                self.append_unmatched_log_sync({
-                    "event": "llm_result", **dict(row),
-                    "llm_diagnostics": diagnostics or {},
-                })
+                if status == "answered":
+                    self.append_unmatched_log_sync({"llm_answer": answer})
+                else:
+                    self.append_unmatched_log_sync({
+                        "event": "llm_result", **dict(row),
+                        "llm_diagnostics": diagnostics or {},
+                    })
 
     async def update_unmatched_result(self, question_id: int, status: str,
                                       answer: str | None,
@@ -413,6 +355,153 @@ class Store:
             await asyncio.to_thread(
                 self.update_unmatched_result_sync, question_id, status, answer,
                 diagnostics,
+            )
+
+    def claim_llm_slot_sync(self, user_id: int, per_minute: int,
+                            per_day: int) -> tuple[bool, str | None, int]:
+        now = datetime.now(timezone.utc)
+        now_epoch = now.timestamp()
+        minute_bucket = int(now_epoch // 60)
+        day_key = now.date().isoformat()
+        minute_wait = max(1, 60 - int(now_epoch % 60))
+        next_day = (now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        day_wait = max(1, int(next_day.timestamp() - now_epoch))
+
+        with closing(self.connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM llm_user_limits WHERE day_key < ?", (day_key,))
+            row = db.execute("""SELECT minute_bucket, minute_count, day_key, day_count
+                FROM llm_user_limits WHERE telegram_id=?""", (user_id,)).fetchone()
+            minute_count = (row["minute_count"] if row and
+                            row["minute_bucket"] == minute_bucket else 0)
+            day_count = row["day_count"] if row and row["day_key"] == day_key else 0
+            if day_count >= per_day:
+                db.rollback()
+                return False, "daily", day_wait
+            if minute_count >= per_minute:
+                db.rollback()
+                return False, "minute", minute_wait
+
+            db.execute("""INSERT INTO llm_user_limits
+                (telegram_id, minute_bucket, minute_count, day_key, day_count)
+                VALUES (?, ?, 1, ?, 1)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                    minute_bucket=excluded.minute_bucket,
+                    minute_count=CASE
+                        WHEN llm_user_limits.minute_bucket=excluded.minute_bucket
+                        THEN llm_user_limits.minute_count+1 ELSE 1 END,
+                    day_key=excluded.day_key,
+                    day_count=CASE
+                        WHEN llm_user_limits.day_key=excluded.day_key
+                        THEN llm_user_limits.day_count+1 ELSE 1 END""",
+                (user_id, minute_bucket, day_key))
+            db.commit()
+            return True, None, 0
+
+    async def claim_llm_slot(self, user_id: int, per_minute: int,
+                             per_day: int) -> tuple[bool, str | None, int]:
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.claim_llm_slot_sync, user_id, per_minute, per_day
+            )
+
+    def get_llm_cache_sync(self, cache_key: str) -> dict[str, Any] | None:
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT status, answer, diagnostics_json, expires_at
+                FROM llm_answer_cache WHERE cache_key=?""", (cache_key,)).fetchone()
+            if not row:
+                return None
+            if row["expires_at"] <= time.time():
+                db.execute("DELETE FROM llm_answer_cache WHERE cache_key=?", (cache_key,))
+                db.commit()
+                return None
+            return {"status": row["status"], "answer": row["answer"],
+                    "diagnostics": json.loads(row["diagnostics_json"])}
+
+    async def get_llm_cache(self, cache_key: str) -> dict[str, Any] | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.get_llm_cache_sync, cache_key)
+
+    def set_llm_cache_sync(self, cache_key: str, status: str, answer: str | None,
+                           diagnostics: dict[str, Any], ttl_seconds: int) -> None:
+        with closing(self.connect()) as db:
+            now = time.time()
+            db.execute("DELETE FROM llm_answer_cache WHERE expires_at <= ?", (now,))
+            db.execute("""INSERT INTO llm_answer_cache
+                (cache_key, status, answer, diagnostics_json, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET status=excluded.status,
+                    answer=excluded.answer, diagnostics_json=excluded.diagnostics_json,
+                    expires_at=excluded.expires_at""",
+                (cache_key, status, answer,
+                 json.dumps(diagnostics, ensure_ascii=False), now + ttl_seconds))
+            db.commit()
+
+    async def set_llm_cache(self, cache_key: str, status: str, answer: str | None,
+                            diagnostics: dict[str, Any], ttl_seconds: int) -> None:
+        async with self.lock:
+            await asyncio.to_thread(
+                self.set_llm_cache_sync, cache_key, status, answer,
+                diagnostics, ttl_seconds,
+            )
+
+    def log_guard_event_once_sync(self, user_id: int, event_type: str,
+                                  reason: str, question: str) -> None:
+        minute_bucket = int(time.time() // 60)
+        with closing(self.connect()) as db:
+            cursor = db.execute("""INSERT OR IGNORE INTO llm_guard_log_windows
+                (telegram_id, event_type, minute_bucket) VALUES (?, ?, ?)""",
+                (user_id, event_type, minute_bucket))
+            db.execute("DELETE FROM llm_guard_log_windows WHERE minute_bucket < ?",
+                       (minute_bucket - 1440,))
+            db.commit()
+            if cursor.rowcount == 1:
+                self.append_unmatched_log_sync({
+                    "event": event_type, "telegram_id": user_id,
+                    "reason": reason, "minute_bucket": minute_bucket,
+                    "question_sample": question[:300],
+                })
+
+    async def log_guard_event_once(self, user_id: int, event_type: str,
+                                   reason: str, question: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(
+                self.log_guard_event_once_sync, user_id, event_type, reason, question
+            )
+
+    def log_cached_llm_result_once_sync(self, user_id: int, status: str,
+                                        answer: str | None,
+                                        diagnostics: dict[str, Any],
+                                        question: str) -> None:
+        minute_bucket = int(time.time() // 60)
+        with closing(self.connect()) as db:
+            cursor = db.execute("""INSERT OR IGNORE INTO llm_guard_log_windows
+                (telegram_id, event_type, minute_bucket)
+                VALUES (?, 'llm_cache_hit', ?)""", (user_id, minute_bucket))
+            db.execute("DELETE FROM llm_guard_log_windows WHERE minute_bucket < ?",
+                       (minute_bucket - 1440,))
+            db.commit()
+            if cursor.rowcount != 1:
+                return
+            if status == "answered":
+                self.append_unmatched_log_sync({"llm_answer": answer})
+            else:
+                self.append_unmatched_log_sync({
+                    "event": "llm_cache_hit", "telegram_id": user_id,
+                    "question_sample": question[:300], "status": status,
+                    "llm_diagnostics": diagnostics,
+                })
+
+    async def log_cached_llm_result_once(self, user_id: int, status: str,
+                                         answer: str | None,
+                                         diagnostics: dict[str, Any],
+                                         question: str) -> None:
+        async with self.lock:
+            await asyncio.to_thread(
+                self.log_cached_llm_result_once_sync, user_id, status,
+                answer, diagnostics, question,
             )
 
     def open_case_id_sync(self, user_id: int) -> int | None:
@@ -561,17 +650,6 @@ class Store:
         async with self.lock:
             return await asyncio.to_thread(self.user_source_was_asked_sync, user_id)
 
-    def resolve_question_sync(self, question_id: int) -> bool:
-        with closing(self.connect()) as db:
-            cursor = db.execute("""UPDATE pending_questions SET status='resolved'
-                WHERE id=? AND status='pending'""", (question_id,))
-            db.commit()
-            return cursor.rowcount == 1
-
-    async def resolve_question(self, question_id: int) -> bool:
-        async with self.lock:
-            return await asyncio.to_thread(self.resolve_question_sync, question_id)
-
     def close_accepted_question_sync(self, question_id: int, manager_id: int) -> bool:
         with closing(self.connect()) as db:
             cursor = db.execute("""UPDATE pending_questions SET status='resolved'
@@ -612,7 +690,10 @@ def read_faq() -> list[dict[str, Any]]:
 def read_dialog() -> dict[str, str]:
     data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
     required = {"calculate_trigger", "shipment_prompt", "unknown_fallback",
-                "active_request_message", "start_message", "faq_text_hint"}
+                "active_request_message", "start_message", "faq_text_hint",
+                "question_mode_required",
+                "low_signal_message", "question_too_long_message",
+                "llm_rate_limit_minute", "llm_rate_limit_daily"}
     if not isinstance(data, dict) or any(
         not isinstance(data.get(key), str) or not data[key].strip() for key in required
     ):
@@ -697,31 +778,24 @@ def read_messages() -> dict[str, Any]:
     data = json.loads(MESSAGES_FILE.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("config/messages.json must contain a JSON object")
-    first_start = data.get("first_start")
-    repeat_start = data.get("repeat_start")
-    if not isinstance(first_start, str) or not first_start.strip():
-        raise ValueError("config/messages.json needs a non-empty first_start string")
-    if not isinstance(repeat_start, list) or not repeat_start:
-        raise ValueError("config/messages.json needs a non-empty repeat_start array")
-    if any(not isinstance(text, str) or not text.strip() for text in repeat_start):
-        raise ValueError("Every repeat_start entry must be a non-empty string")
+    faq_followup = data.get("faq_followup")
+    if not isinstance(faq_followup, str) or not faq_followup.strip():
+        raise ValueError("config/messages.json needs a non-empty faq_followup message")
     manager_hud = data.get("manager_hud")
     if not isinstance(manager_hud, dict):
         raise ValueError("config/messages.json needs a manager_hud object")
     required_hud_messages = {
         "unauthorized", "welcome", "requests_button", "requests_description",
         "requests_empty", "requests_header", "request_item", "select_prompt",
-        "invalid_selection", "reply_mode", "answer_sent", "request_unavailable",
-        "delivery_failed", "unknown_question_notification",
+        "invalid_selection", "request_card", "request_unavailable",
         "my_requests_button", "my_requests_empty", "my_requests_header",
         "close_request_button", "request_closed", "request_close_failed",
-        "answer_sent_open", "client_request_closed",
+        "client_request_closed",
     }
     for key in required_hud_messages:
         if not isinstance(manager_hud.get(key), str) or not manager_hud[key].strip():
             raise ValueError(f"config/messages.json manager_hud.{key} must be a non-empty string")
-    return {"first_start": first_start, "repeat_start": repeat_start,
-            "manager_hud": manager_hud}
+    return {"manager_hud": manager_hud, "faq_followup": faq_followup.strip()}
 
 
 def answer_for(text: str, faq: list[dict[str, Any]]) -> str | None:
@@ -729,24 +803,8 @@ def answer_for(text: str, faq: list[dict[str, Any]]) -> str | None:
     return str(matches[0]["answer"]) if matches else None
 
 
-def contact_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        [[KeyboardButton("Поделиться номером телефона", request_contact=True)]],
-        resize_keyboard=True, one_time_keyboard=True,
-    )
-
-
 def deps(context: ContextTypes.DEFAULT_TYPE) -> tuple[Store, logging.Logger]:
     return context.application.bot_data["store"], context.application.bot_data["logger"]
-
-
-async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
-    store, _ = deps(context)
-    user, message = update.effective_user, update.effective_message
-    if user and message:
-        await store.record(user.id, "out", text)
-        await message.reply_text(text)
-
 
 
 async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -758,8 +816,7 @@ async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for key in ("manager_selecting_request", "manager_selecting_accepted",
-                "manager_current_request",
-                "manager_replying_to_user"):
+                "manager_current_request"):
         context.user_data.pop(key, None)
     from guided_flow import start_flow
     await start_flow(update, context)
@@ -772,7 +829,6 @@ async def dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     manager_states = (
         "manager_selecting_request", "manager_selecting_accepted",
         "manager_current_request",
-        "manager_replying_to_user",
     )
     is_manager = user.id in context.application.bot_data["manager_map"]
     is_in_manager_hud = any(key in context.user_data for key in manager_states)
