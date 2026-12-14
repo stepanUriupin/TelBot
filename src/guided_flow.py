@@ -6,6 +6,11 @@ from typing import Any
 
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+from order_parser import (
+    FIELDS as ORDER_FIELDS,
+    parse_order_message,
+    validate_order_correction,
+)
 
 MAIN = "Главное меню"
 CALCULATE = "Рассчитать доставку"
@@ -56,8 +61,13 @@ def _low_signal_reason(text: str) -> str | None:
 
 def _order_keyboard(stage: str) -> list[list[str]]:
     if stage == "order_review":
-        return [["Подтвердить заявку"], ["Изменить маршрут", "Изменить груз"],
-                ["Изменить дополнительные сведения"]]
+        return [
+            ["Подтвердить заявку"],
+            ["Изменить маршрут", "Изменить груз"],
+            ["Изменить вес", "Изменить объём"],
+            ["Изменить количество мест", "Изменить размеры"],
+            ["Изменить дополнительные сведения"],
+        ]
     if stage == "final_review":
         return [[SEND], [EDIT]]
     return [[SKIP]]
@@ -72,8 +82,11 @@ def _message(update: Update) -> Any:
 
 
 def _new_order() -> dict[str, Any]:
-    return {"mode": "order", "route": "", "cargo": "", "details": "",
-            "contact_method": "", "phone": "", "stage": "route"}
+    return {
+        "mode": "order", "route": "", "cargo": "", "weight": "",
+        "volume": "", "places": "", "dimensions": "", "details": "",
+        "contact_method": "", "phone": "", "stage": "route",
+    }
 
 
 def _format_summary(user: Any, draft: dict[str, Any]) -> str:
@@ -83,7 +96,11 @@ def _format_summary(user: Any, draft: dict[str, Any]) -> str:
     else:
         lines.extend([
             f"Маршрут: {draft.get('route') or 'не указан'}",
-            f"Груз и параметры: {draft.get('cargo') or 'не указаны'}",
+            f"Груз: {draft.get('cargo') or 'не указан'}",
+            f"Вес: {draft.get('weight') or 'не указан'}",
+            f"Объём: {draft.get('volume') or 'не указан'}",
+            f"Количество мест: {draft.get('places') or 'не указано'}",
+            f"Размеры: {draft.get('dimensions') or 'не указаны'}",
             f"Дополнительные сведения: {draft.get('details') or 'не указаны'}",
         ])
     if draft.get("contact_method"):
@@ -107,8 +124,9 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def _begin_order(message: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data["guided"] = _new_order()
-    context.user_data["guided"]["stage"] = "shipment_response"
+    draft = _new_order()
+    draft["stage"] = "shipment_response"
+    context.user_data["guided"] = draft
     await message.reply_text(
         context.application.bot_data["dialog"]["shipment_prompt"],
         reply_markup=_keyboard(context, [[SKIP]]),
@@ -118,16 +136,20 @@ async def _begin_order(message: Any, context: ContextTypes.DEFAULT_TYPE) -> None
 async def _ask_next(message: Any, context: ContextTypes.DEFAULT_TYPE,
                     draft: dict[str, Any]) -> None:
     stage = draft["stage"]
-    prompts = {
-        "route": "Укажите город отправления и город доставки. Если маршрут пока неизвестен, выберите «Пока не знаю».",
-        "cargo": "Укажите описание груза и известные параметры: вес, объём, количество мест и размеры. Можно приблизительно.",
-        "details": "Если известно, добавьте дату готовности, вид перевозки, условия забора или нужные услуги. Если пока нечего добавить, выберите «Пока не знаю».",
-    }
-    await message.reply_text(prompts[stage], reply_markup=_keyboard(context, [[SKIP]]))
+    prompt = context.application.bot_data["dialog"]["order_prompts"][stage]
+    if draft.get("editing_field") == stage:
+        labels = {
+            "route": "маршрут", "cargo": "груз", "weight": "вес",
+            "volume": "объём", "places": "количество мест",
+            "dimensions": "размеры", "details": "дополнительные сведения",
+        }
+        prompt = f"Изменяем {labels[stage]}.\n{prompt}"
+    await message.reply_text(prompt, reply_markup=_keyboard(context, [[SKIP]]))
 
 
 async def _show_order_review(message: Any, context: ContextTypes.DEFAULT_TYPE,
                              user: Any, draft: dict[str, Any]) -> None:
+    draft.pop("editing_field", None)
     draft["stage"] = "order_review"
     rows = ([["Подтвердить заявку"], ["Изменить запрос"]]
             if draft.get("mode") == "manager" else _order_keyboard("order_review"))
@@ -486,24 +508,75 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if stage == "shipment_response":
         if text.casefold() != SKIP.casefold():
             if len(text) > 2000:
-                await message.reply_text("Сократите ответ до 2000 символов, пожалуйста.",
+                await message.reply_text("Сократите заявку до 2000 символов, пожалуйста.",
                                          reply_markup=_keyboard(context, [[SKIP]]))
                 return
-            draft["details"] = "Данные для расчёта: " + text
+            parsed = parse_order_message(
+                text, context.application.bot_data["order_mapping"]
+            )
+            llm_config = context.application.bot_data["llm_config"]
+            api_key = context.application.bot_data["openai_api_key"]
+            if parsed["details"].strip() and llm_config["enabled"] and api_key:
+                store = context.application.bot_data["store"]
+                allowed, _, _ = await store.claim_llm_slot(
+                    user.id,
+                    llm_config["per_user_requests_per_minute"],
+                    llm_config["per_user_requests_per_day"],
+                )
+                if allowed:
+                    try:
+                        from llm_fallback import LLMAPIError, correct_order_mapping
+
+                        candidate, status = await correct_order_mapping(
+                            api_key=api_key,
+                            config=llm_config,
+                            original=text,
+                            parsed=parsed,
+                        )
+                        corrected = validate_order_correction(text, parsed, candidate)
+                        if status == "completed" and corrected is not None:
+                            parsed = corrected
+                            context.application.bot_data["logger"].info(
+                                "LLM order mapping check completed"
+                            )
+                        elif status == "completed":
+                            context.application.bot_data["logger"].warning(
+                                "LLM order mapping result rejected by local validation"
+                            )
+                    except LLMAPIError as exc:
+                        context.application.bot_data["logger"].warning(
+                            "LLM order mapping request failed; status=%s",
+                            exc.diagnostics.get("http_status", "connection_error"),
+                        )
+                    except Exception as exc:
+                        context.application.bot_data["logger"].warning(
+                            "LLM order mapping failed (%s)", type(exc).__name__
+                        )
+            draft.update(parsed)
         draft["stage"] = "order_review"
         await _show_order_review(message, context, user, draft)
         return
 
-    if stage in {"route", "cargo", "details"}:
+    order_fields = ORDER_FIELDS
+    if stage in order_fields:
         field = stage
-        if text.casefold() != SKIP.casefold():
+        if text.casefold() == SKIP.casefold():
+            draft[field] = ""
+        else:
             if len(text) > 1000:
                 await message.reply_text("Сократите ответ до 1000 символов, пожалуйста.",
                                          reply_markup=_keyboard(context, [[SKIP]]))
                 return
-            # Preserve the client's wording and confirm it on the review screen.
             draft[field] = text
-        draft["stage"] = {"route": "cargo", "cargo": "details", "details": "order_review"}[stage]
+        if draft.pop("editing_field", None):
+            await _show_order_review(message, context, user, draft)
+            return
+        next_stage = {
+            "route": "cargo", "cargo": "weight", "weight": "volume",
+            "volume": "places", "places": "dimensions",
+            "dimensions": "details", "details": "order_review",
+        }[stage]
+        draft["stage"] = next_stage
         if draft["stage"] == "order_review":
             await _show_order_review(message, context, user, draft)
         else:
@@ -578,16 +651,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                                      reply_markup=_keyboard(context))
             return
         edit_fields = {
-            "Изменить маршрут": ("route", "Укажите маршрут заново."),
-            "Изменить груз": ("cargo", "Укажите груз и параметры заново."),
-            "Изменить дополнительные сведения": ("details", "Укажите дополнительные сведения заново."),
+            "Изменить маршрут": "route",
+            "Изменить груз": "cargo",
+            "Изменить вес": "weight",
+            "Изменить объём": "volume",
+            "Изменить количество мест": "places",
+            "Изменить размеры": "dimensions",
+            "Изменить дополнительные сведения": "details",
         }
         if text in {"Подтвердить заявку", SEND}:
             await _ask_contact_method(message, context, draft)
         elif text in edit_fields:
-            field, prompt = edit_fields[text]
+            field = edit_fields[text]
+            draft["editing_field"] = field
             draft["stage"] = field
-            await message.reply_text(prompt, reply_markup=_keyboard(context, [[SKIP]]))
+            await _ask_next(message, context, draft)
         else:
             await _show_order_review(message, context, user, draft)
         return

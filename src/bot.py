@@ -29,6 +29,7 @@ EXPORT_INTERVAL_SECONDS = 60 * 60
 FAQ_FILE = ROOT / "config" / "faq.json"
 MESSAGES_FILE = ROOT / "config" / "messages.json"
 DIALOG_FILE = ROOT / "config" / "dialog.json"
+ORDER_MAPPING_FILE = ROOT / "config" / "order_mapping.json"
 
 
 def load_env() -> None:
@@ -687,7 +688,7 @@ def read_faq() -> list[dict[str, Any]]:
     return entries
 
 
-def read_dialog() -> dict[str, str]:
+def read_dialog() -> dict[str, Any]:
     data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
     required = {"calculate_trigger", "shipment_prompt", "unknown_fallback",
                 "active_request_message", "start_message", "faq_text_hint",
@@ -698,6 +699,63 @@ def read_dialog() -> dict[str, str]:
         not isinstance(data.get(key), str) or not data[key].strip() for key in required
     ):
         raise ValueError("config/dialog.json must define calculate_trigger, shipment_prompt, and unknown_fallback")
+    order_prompts = data.get("order_prompts")
+    required_order_prompts = {
+        "route", "cargo", "weight", "volume", "places", "dimensions", "details",
+    }
+    if not isinstance(order_prompts, dict) or any(
+        not isinstance(order_prompts.get(key), str) or not order_prompts[key].strip()
+        for key in required_order_prompts
+    ):
+        raise ValueError("config/dialog.json must define prompts for every order field")
+    return data
+
+
+def read_order_mapping() -> dict[str, Any]:
+    data = json.loads(ORDER_MAPPING_FILE.read_text(encoding="utf-8"))
+    from order_parser import FIELDS
+
+    if not isinstance(data, dict):
+        raise ValueError("config/order_mapping.json must contain a JSON object")
+    labels = data.get("labels")
+    units = data.get("units")
+    separators = data.get("separators")
+    if not isinstance(labels, dict) or not isinstance(units, dict):
+        raise ValueError("config/order_mapping.json needs labels and units objects")
+    for field in FIELDS:
+        aliases = labels.get(field)
+        if not isinstance(aliases, list) or not aliases or any(
+            not isinstance(alias, str) or not alias.strip() for alias in aliases
+        ):
+            raise ValueError(f"config/order_mapping.json labels.{field} must be a non-empty string array")
+    for field in ("weight", "volume", "places", "dimensions"):
+        aliases = units.get(field)
+        if not isinstance(aliases, list) or not aliases or any(
+            not isinstance(alias, str) or not alias.strip() for alias in aliases
+        ):
+            raise ValueError(f"config/order_mapping.json units.{field} must be a non-empty string array")
+    for group in ("route", "dimensions", "from", "to"):
+        aliases = separators.get(group) if isinstance(separators, dict) else None
+        if not isinstance(aliases, list) or not aliases or any(
+            not isinstance(alias, str) or not alias.strip() for alias in aliases
+        ):
+            raise ValueError(f"config/order_mapping.json separators.{group} must be a non-empty string array")
+    for key in ("cargo_cues", "details_cues", "residual_field_markers"):
+        aliases = data.get(key)
+        if not isinstance(aliases, list) or not aliases or any(
+            not isinstance(alias, str) or not alias.strip() for alias in aliases
+        ):
+            raise ValueError(f"config/order_mapping.json {key} must be a non-empty string array")
+
+    owners: dict[str, str] = {}
+    for field, aliases in labels.items():
+        for alias in aliases:
+            key = normalize(alias)
+            if key in owners and owners[key] != field:
+                raise ValueError(
+                    f"config/order_mapping.json label {alias!r} maps to both {owners[key]} and {field}"
+                )
+            owners[key] = field
     return data
 
 
@@ -880,6 +938,7 @@ def main() -> None:
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), dialog=read_dialog(),
+                        order_mapping=read_order_mapping(),
                         manager_map=manager_map, messages=read_messages(),
                         company=read_company(),
                         llm_config=llm_config, knowledge=knowledge,

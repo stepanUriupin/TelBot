@@ -21,6 +21,10 @@ LLM abuse controls are configured in `config/llm.json`: obvious low-signal messa
 
 FAQ entries have category, question, answer, and optional synonyms fields. Each synonym is one or two key terms; word order does not matter, and longer terms tolerate small spelling or ending differences. Categories are delivery, customs, services, and company. `/start` offers delivery calculation and company information. The company description is configured in `config/company.json`; after viewing it, the client can start a request or explicitly enter question mode. FAQ lookup and the LLM fallback run in question mode (and remain available to clients with an active accepted request). A request is reviewed and edited by the client before contact details are collected and it is sent to managers. Registration is created only on submission.
 
+Shipment request field labels, unit variants, route separators, and dimension separators are editable in `config/order_mapping.json`. Add spellings or synonyms to the corresponding arrays there; labels map fields when followed by a colon, while units and separators help identify values in free-form request messages.
+
+If the deterministic shipment parser leaves text in “Дополнительные сведения”, the bot may use the configured LLM to redistribute only text already present in the client's message across the request fields. The extraction instructions are in `config/llm.json`; a local validation rejects added or dropped content, and the original parsed request remains the fallback if the model is unavailable or its output is invalid. This check uses the same per-user LLM limits as FAQ fallback calls.
+
 Registration accepts only the user's own Telegram contact. A contact whose Telegram user ID differs from the sender is rejected.
 
 The greeting and main-menu prompt are configured in `config/dialog.json` under `start_message`. Manager HUD copy remains in `config/messages.json` under `manager_hud`.
