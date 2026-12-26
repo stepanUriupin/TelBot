@@ -1,3 +1,5 @@
+import json
+from typing import Any
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.error import TelegramError
@@ -17,6 +19,58 @@ def _request_actions(messages: dict[str, str], *, accepted: bool = False) -> Rep
             else [[ACCEPT_REQUEST]])
     rows.extend([[messages["requests_button"]], [messages["my_requests_button"]]])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def _request_attachments(request: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = request.get("attachments_json", "[]")
+    try:
+        attachments = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return []
+    return ([item for item in attachments if isinstance(item, dict)]
+            if isinstance(attachments, list) else [])
+
+
+async def _send_request_attachments(context: ContextTypes.DEFAULT_TYPE, manager_id: int,
+                                    request: dict[str, Any]) -> None:
+    attachments = _request_attachments(request)
+    total = len(attachments)
+    for index, attachment in enumerate(attachments, 1):
+        file_id = attachment.get("file_id")
+        kind = attachment.get("kind")
+        if not isinstance(file_id, str) or not file_id:
+            continue
+        caption = attachment.get("caption") or f"Вложение {index} из {total} к заявке №{request['id']}"
+        try:
+            if kind == "photo":
+                await context.bot.send_photo(chat_id=manager_id, photo=file_id, caption=caption)
+            elif kind == "document":
+                await context.bot.send_document(
+                    chat_id=manager_id, document=file_id, caption=caption,
+                    filename=attachment.get("file_name"),
+                )
+        except TelegramError:
+            context.application.bot_data["logger"].exception(
+                "Could not display attachment for request_id=%s manager_id=%s",
+                request["id"], manager_id,
+            )
+            await context.bot.send_message(
+                chat_id=manager_id,
+                text=f"Не удалось загрузить вложение к заявке №{request['id']}.",
+            )
+
+
+def _request_card_text(messages: dict[str, str], request: dict[str, Any]) -> str:
+    text = messages["request_card"].format(
+        display_name=request["display_name"],
+        username=request["username"] or "—",
+        telegram_id=request["telegram_id"],
+        question=request["question"][:1500],
+    )
+    count = len(_request_attachments(request))
+    if count:
+        text += f"\n\nВложений: {count}. Они будут отправлены следом."
+    return text
 
 
 async def manager_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -77,6 +131,9 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 telegram_id=request["telegram_id"],
                 question=question,
             )
+            attachment_count = len(_request_attachments(request))
+            if attachment_count:
+                item += f"\nВложений: {attachment_count}"
             if len(current_part) + len(item) + 2 > 3500:
                 parts.append(current_part)
                 current_part = item
@@ -106,13 +163,17 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         }
         items = [messages["my_requests_header"]]
         for index, request in enumerate(requests, 1):
-            items.append(messages["request_item"].format(
+            item = messages["request_item"].format(
                 number=index,
                 display_name=request["display_name"],
                 username=request["username"] or "не указан",
                 telegram_id=request["telegram_id"],
                 question=request["question"][:1300],
-            ))
+            )
+            attachment_count = len(_request_attachments(request))
+            if attachment_count:
+                item += f"\nВложений: {attachment_count}"
+            items.append(item)
         items.append(messages["select_prompt"])
         await message.reply_text("\n\n".join(items))
         return
@@ -129,12 +190,11 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(messages["request_unavailable"])
             return
         context.user_data[CURRENT_REQUEST] = question_id
-        await message.reply_text(messages["request_card"].format(
-            display_name=request["display_name"],
-            username=request["username"] or "—",
-            telegram_id=request["telegram_id"],
-            question=request["question"][:1500],
-        ), reply_markup=_request_actions(messages, accepted=True))
+        await message.reply_text(
+            _request_card_text(messages, request),
+            reply_markup=_request_actions(messages, accepted=True),
+        )
+        await _send_request_attachments(context, user.id, request)
         return
 
     if SELECTING_REQUEST in context.user_data:
@@ -149,14 +209,13 @@ async def manager_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(messages["request_unavailable"])
             return
         context.user_data[CURRENT_REQUEST] = question_id
-        await message.reply_text(messages["request_card"].format(
-            display_name=request["display_name"],
-            username=request["username"] or "—",
-            telegram_id=request["telegram_id"],
-            question=request["question"][:1500],
-        ), reply_markup=_request_actions(
-            messages, accepted=request.get("accepted_by") == user.id
-        ))
+        await message.reply_text(
+            _request_card_text(messages, request),
+            reply_markup=_request_actions(
+                messages, accepted=request.get("accepted_by") == user.id
+            ),
+        )
+        await _send_request_attachments(context, user.id, request)
         return
 
     question_id = context.user_data.get(CURRENT_REQUEST)

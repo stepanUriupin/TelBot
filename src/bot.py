@@ -29,7 +29,6 @@ EXPORT_INTERVAL_SECONDS = 60 * 60
 FAQ_FILE = ROOT / "config" / "faq.json"
 MESSAGES_FILE = ROOT / "config" / "messages.json"
 DIALOG_FILE = ROOT / "config" / "dialog.json"
-ORDER_MAPPING_FILE = ROOT / "config" / "order_mapping.json"
 
 
 def load_env() -> None:
@@ -146,6 +145,7 @@ class Store:
                     CHECK(status IN ('pending', 'resolved')),
                 accepted_by INTEGER,
                 accepted_at TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS unmatched_questions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +181,9 @@ class Store:
                 db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_by INTEGER")
             if "accepted_at" not in pending_columns:
                 db.execute("ALTER TABLE pending_questions ADD COLUMN accepted_at TEXT")
+            if "attachments_json" not in pending_columns:
+                db.execute("""ALTER TABLE pending_questions ADD COLUMN attachments_json
+                    TEXT NOT NULL DEFAULT '[]'""")
 
             columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
             if "source" not in columns:
@@ -291,6 +294,18 @@ class Store:
     async def register(self, user: Any, phone: str) -> None:
         async with self.lock:
             await asyncio.to_thread(self.register_sync, user, phone)
+
+    def user_phone_sync(self, user_id: int) -> str | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT phone FROM users WHERE telegram_id=?", (user_id,)
+            ).fetchone()
+            phone = row["phone"].strip() if row and row["phone"] else ""
+            return phone or None
+
+    async def user_phone(self, user_id: int) -> str | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.user_phone_sync, user_id)
 
     def add_pending_question_sync(self, user_id: int, username: str | None,
                                   display_name: str, question: str) -> int:
@@ -526,28 +541,34 @@ class Store:
         async with self.lock:
             return await asyncio.to_thread(self.has_accepted_case_sync, user_id)
 
-    def create_lead_sync(self, user: Any, phone: str, card: str) -> int:
+    def create_lead_sync(self, user: Any, phone: str, card: str,
+                         attachments: list[dict[str, Any]] | None = None) -> int:
         with closing(self.connect()) as db:
             db.execute("""INSERT INTO users (telegram_id, phone, username) VALUES (?, ?, ?)
                 ON CONFLICT(telegram_id) DO UPDATE SET
                 phone=excluded.phone, username=excluded.username""",
                 (user.id, phone, user.username))
             cursor = db.execute("""INSERT INTO pending_questions
-                (telegram_id, username, display_name, question, created_at)
-                VALUES (?, ?, ?, ?, ?)""",
-                (user.id, user.username, user.full_name, card, stamp()))
+                (telegram_id, username, display_name, question, created_at, attachments_json)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (user.id, user.username, user.full_name, card, stamp(),
+                 json.dumps(attachments or [], ensure_ascii=False)))
             db.commit()
             self.export_if_due(db)
             return int(cursor.lastrowid)
 
-    async def create_lead(self, user: Any, phone: str, card: str) -> int:
+    async def create_lead(self, user: Any, phone: str, card: str,
+                          attachments: list[dict[str, Any]] | None = None) -> int:
         async with self.lock:
-            return await asyncio.to_thread(self.create_lead_sync, user, phone, card)
+            return await asyncio.to_thread(
+                self.create_lead_sync, user, phone, card, attachments
+            )
 
     def pending_questions_sync(self) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id, telegram_id,
-                username, display_name, question, created_at, accepted_by, accepted_at
+                username, display_name, question, created_at, accepted_by, accepted_at,
+                attachments_json
                 FROM pending_questions WHERE status='pending' ORDER BY id""")]
 
     async def pending_questions(self) -> list[dict[str, Any]]:
@@ -557,7 +578,8 @@ class Store:
     def accepted_questions_sync(self, manager_id: int) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id, telegram_id,
-                username, display_name, question, created_at, accepted_by, accepted_at
+                username, display_name, question, created_at, accepted_by, accepted_at,
+                attachments_json
                 FROM pending_questions WHERE status='pending' AND accepted_by=?
                 ORDER BY accepted_at, id""", (manager_id,))]
 
@@ -568,7 +590,7 @@ class Store:
     def get_pending_question_sync(self, question_id: int) -> dict[str, Any] | None:
         with closing(self.connect()) as db:
             row = db.execute("""SELECT id, telegram_id, username, display_name,
-                question, accepted_by, accepted_at
+                question, accepted_by, accepted_at, attachments_json
                 FROM pending_questions WHERE id=? AND status='pending'""",
                 (question_id,)).fetchone()
             return dict(row) if row else None
@@ -580,7 +602,7 @@ class Store:
     def claim_question_sync(self, question_id: int, manager_id: int) -> tuple[str, dict[str, Any] | None]:
         with closing(self.connect()) as db:
             row = db.execute("""SELECT id, telegram_id, username, display_name,
-                question, accepted_by FROM pending_questions
+                question, accepted_by, attachments_json FROM pending_questions
                 WHERE id=? AND status='pending'""", (question_id,)).fetchone()
             if row is None:
                 return "unavailable", None
@@ -597,7 +619,7 @@ class Store:
                 request["accepted_by"] = manager_id
                 return "claimed", request
             latest = db.execute("""SELECT id, telegram_id, username, display_name,
-                question, accepted_by FROM pending_questions
+                question, accepted_by, attachments_json FROM pending_questions
                 WHERE id=? AND status='pending'""", (question_id,)).fetchone()
             if latest is not None and latest["accepted_by"] is not None:
                 latest = dict(latest)
@@ -690,72 +712,17 @@ def read_faq() -> list[dict[str, Any]]:
 
 def read_dialog() -> dict[str, Any]:
     data = json.loads(DIALOG_FILE.read_text(encoding="utf-8"))
-    required = {"calculate_trigger", "shipment_prompt", "unknown_fallback",
+    required = {"calculate_trigger", "unknown_fallback",
                 "active_request_message", "start_message", "faq_text_hint",
                 "question_mode_required",
-                "low_signal_message", "question_too_long_message",
+                "manager_request_prompt", "manager_request_sent", "manager_followup_sent",
+                "manager_followup_failed", "attachment_forwarded", "order_sent",
+                "attachment_added", "low_signal_message", "question_too_long_message",
                 "llm_rate_limit_minute", "llm_rate_limit_daily"}
     if not isinstance(data, dict) or any(
         not isinstance(data.get(key), str) or not data[key].strip() for key in required
     ):
-        raise ValueError("config/dialog.json must define calculate_trigger, shipment_prompt, and unknown_fallback")
-    order_prompts = data.get("order_prompts")
-    required_order_prompts = {
-        "route", "cargo", "weight", "volume", "places", "dimensions", "details",
-    }
-    if not isinstance(order_prompts, dict) or any(
-        not isinstance(order_prompts.get(key), str) or not order_prompts[key].strip()
-        for key in required_order_prompts
-    ):
-        raise ValueError("config/dialog.json must define prompts for every order field")
-    return data
-
-
-def read_order_mapping() -> dict[str, Any]:
-    data = json.loads(ORDER_MAPPING_FILE.read_text(encoding="utf-8"))
-    from order_parser import FIELDS
-
-    if not isinstance(data, dict):
-        raise ValueError("config/order_mapping.json must contain a JSON object")
-    labels = data.get("labels")
-    units = data.get("units")
-    separators = data.get("separators")
-    if not isinstance(labels, dict) or not isinstance(units, dict):
-        raise ValueError("config/order_mapping.json needs labels and units objects")
-    for field in FIELDS:
-        aliases = labels.get(field)
-        if not isinstance(aliases, list) or not aliases or any(
-            not isinstance(alias, str) or not alias.strip() for alias in aliases
-        ):
-            raise ValueError(f"config/order_mapping.json labels.{field} must be a non-empty string array")
-    for field in ("weight", "volume", "places", "dimensions"):
-        aliases = units.get(field)
-        if not isinstance(aliases, list) or not aliases or any(
-            not isinstance(alias, str) or not alias.strip() for alias in aliases
-        ):
-            raise ValueError(f"config/order_mapping.json units.{field} must be a non-empty string array")
-    for group in ("route", "dimensions", "from", "to"):
-        aliases = separators.get(group) if isinstance(separators, dict) else None
-        if not isinstance(aliases, list) or not aliases or any(
-            not isinstance(alias, str) or not alias.strip() for alias in aliases
-        ):
-            raise ValueError(f"config/order_mapping.json separators.{group} must be a non-empty string array")
-    for key in ("cargo_cues", "details_cues", "residual_field_markers"):
-        aliases = data.get(key)
-        if not isinstance(aliases, list) or not aliases or any(
-            not isinstance(alias, str) or not alias.strip() for alias in aliases
-        ):
-            raise ValueError(f"config/order_mapping.json {key} must be a non-empty string array")
-
-    owners: dict[str, str] = {}
-    for field, aliases in labels.items():
-        for alias in aliases:
-            key = normalize(alias)
-            if key in owners and owners[key] != field:
-                raise ValueError(
-                    f"config/order_mapping.json label {alias!r} maps to both {owners[key]} and {field}"
-                )
-            owners[key] = field
+        raise ValueError("config/dialog.json must define calculate_trigger and the dialog messages")
     return data
 
 
@@ -901,6 +868,11 @@ async def dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await handle_text(update, context)
 
 
+async def dispatch_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from guided_flow import handle_web_app_data
+    await handle_web_app_data(update, context)
+
+
 async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
@@ -938,7 +910,6 @@ def main() -> None:
     app = (Application.builder().token(token).concurrent_updates(16)
            .post_init(post_init).build())
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), dialog=read_dialog(),
-                        order_mapping=read_order_mapping(),
                         manager_map=manager_map, messages=read_messages(),
                         company=read_company(),
                         llm_config=llm_config, knowledge=knowledge,
@@ -951,8 +922,12 @@ def main() -> None:
     app.add_handler(CommandHandler("id", show_id))
     from manager_hud import manager_command
     app.add_handler(CommandHandler("manager", manager_command))
-    from guided_flow import handle_contact
+    from guided_flow import handle_contact, handle_manager_attachment
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+    app.add_handler(MessageHandler(
+        filters.PHOTO | filters.Document.ALL, handle_manager_attachment
+    ))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, dispatch_web_app_data))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, dispatch_text))
     app.add_handler(MessageHandler(filters.ALL, track_activity), group=1)
     logger.info("Starting bot; FAQ entries=%d manager chats=%d",

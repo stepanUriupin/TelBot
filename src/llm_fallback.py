@@ -36,9 +36,8 @@ def load_llm_config() -> dict[str, Any]:
         raise ValueError("config/llm.json needs a boolean enabled field")
     if not isinstance(config.get("model"), str) or not config["model"].strip():
         raise ValueError("config/llm.json needs a non-empty model field")
-    for key in ("instructions", "order_mapping_instructions"):
-        if not isinstance(config.get(key), str) or not config[key].strip():
-            raise ValueError(f"config/llm.json needs non-empty {key}")
+    if not isinstance(config.get("instructions"), str) or not config["instructions"].strip():
+        raise ValueError("config/llm.json needs non-empty instructions")
     if not isinstance(config.get("max_output_tokens"), int):
         raise ValueError("config/llm.json needs an integer max_output_tokens")
     for key in ("max_question_chars", "per_user_requests_per_minute",
@@ -198,83 +197,4 @@ async def answer_question(*, api_key: str, config: dict[str, Any], knowledge: st
                           faq: list[dict[str, Any]], question: str) -> LLMResult:
     return await asyncio.to_thread(
         _request_answer, api_key, config, knowledge, faq, question
-    )
-
-
-def _request_order_correction(api_key: str, config: dict[str, Any], original: str,
-                              parsed: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
-    from order_parser import FIELDS
-
-    schema = {
-        "type": "object",
-        "properties": {field: {"type": "string"} for field in FIELDS},
-        "required": list(FIELDS),
-        "additionalProperties": False,
-    }
-    payload = {
-        "model": config["model"],
-        "instructions": config["order_mapping_instructions"],
-        "input": json.dumps({"original_message": original, "parsed_fields": parsed},
-                            ensure_ascii=False),
-        "max_output_tokens": min(int(config["max_output_tokens"]), 300),
-        "reasoning": {"effort": config.get("reasoning_effort", "none")},
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "shipment_request_fields",
-                "strict": True,
-                "schema": schema,
-            }
-        },
-    }
-    request = Request(
-        "https://api.openai.com/v1/responses",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=int(config.get("timeout_seconds", 30))) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        error_type = error_code = None
-        try:
-            error = json.loads(exc.read().decode("utf-8")).get("error", {})
-            if isinstance(error, dict):
-                error_type = error.get("type")
-                error_code = error.get("code")
-        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-            pass
-        raise LLMAPIError({"http_status": exc.code, "api_error_type": error_type,
-                           "api_error_code": error_code}) from None
-    except URLError as exc:
-        reason = getattr(exc, "reason", None)
-        raise LLMAPIError({"connection_error_type": type(reason).__name__}) from None
-
-    for item in result.get("output", []):
-        for content in item.get("content", []) if isinstance(item, dict) else []:
-            if isinstance(content, dict) and content.get("type") == "refusal":
-                return None, "refusal"
-    if result.get("status") == "incomplete":
-        return None, "incomplete"
-    if result.get("status") != "completed":
-        return None, "failed"
-    output = _extract_text(result)
-    if not output:
-        return None, "empty_output"
-    try:
-        fields = json.loads(output)
-    except json.JSONDecodeError:
-        return None, "invalid_json"
-    if not isinstance(fields, dict):
-        return None, "invalid_shape"
-    return fields, "completed"
-
-
-async def correct_order_mapping(*, api_key: str, config: dict[str, Any],
-                                original: str, parsed: dict[str, str]
-                                ) -> tuple[dict[str, Any] | None, str]:
-    return await asyncio.to_thread(
-        _request_order_correction, api_key, config, original, parsed
     )
