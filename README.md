@@ -25,6 +25,8 @@ Shipment data is entered in the Telegram Mini App at `webapp/index.html`. Host t
 
 Registration accepts only the user's own Telegram contact. A contact whose Telegram user ID differs from the sender is rejected.
 
+Bitrix24 lead sync is configured with `BITRIX_WEBHOOK_URL` in the local `.env`. Leave it blank to keep CRM sync disabled. On delivery request submission, the bot creates a REST 3.0 lead with the Telegram user's name and phone as CRM fields; Telegram ID and username, preferred contact method, and all seven shipment form fields are stored in the lead comments. The optional “where did you hear about us?” answer updates the lead source description after the user responds. The local request row stores the Bitrix lead ID, and the lead's `originatorId`/`originId` pair prevents a repeated sync from creating another lead. Keep the incoming webhook URL private and out of Git.
+
 The greeting and main-menu prompt are configured in `config/dialog.json` under `start_message`. Manager HUD copy remains in `config/messages.json` under `manager_hud`.
 
 Managers whose Telegram IDs are listed in MANAGER_CHAT_IDS can open the manager menu with /manager. “Проверить запросы” lists new requests. A manager can accept a request, find it under “Мои заявки”, and close it when work is complete. The bot notifies the client automatically when a request is accepted or closed; managers cannot send free-form messages to clients through the bot. Closing restores the client's ability to start another request; FAQ remains available while the request is active. Photos and documents attached before submission are stored with the request and sent to the manager when its HUD card is opened. Manager menu text is configured in config/messages.json under manager_hud.

@@ -276,6 +276,23 @@ async def _send_lead(update: Update, context: ContextTypes.DEFAULT_TYPE,
         user, draft["phone"], card, draft.get("attachments", [])
     )
     logger = context.application.bot_data["logger"]
+    bitrix_client = context.application.bot_data.get("bitrix_client")
+    if bitrix_client and draft.get("mode") != "manager":
+        try:
+            bitrix_lead_id = await store.bitrix_lead_id(request_id)
+            if bitrix_lead_id is None:
+                source = await store.user_source(user.id)
+                bitrix_lead_id = await bitrix_client.create_lead(
+                    request_id, user, draft["phone"],
+                    draft.get("contact_method", ""), draft, source,
+                )
+                await store.save_bitrix_lead_id(request_id, bitrix_lead_id)
+            logger.info("Bitrix lead sync completed local_request_id=%s bitrix_lead_id=%s",
+                        request_id, bitrix_lead_id)
+        except Exception as exc:
+            error_code = getattr(exc, "code", type(exc).__name__)
+            logger.warning("Bitrix lead sync failed local_request_id=%s error=%s",
+                           request_id, error_code)
     delivered = False
     notification = (
         f"Новая заявка №{request_id}\n{card}\n\n"
@@ -431,6 +448,26 @@ async def _forward_manager_text(update: Update, context: ContextTypes.DEFAULT_TY
                 request_id, manager_username,
             )
     return delivered
+
+
+async def _sync_bitrix_source(context: ContextTypes.DEFAULT_TYPE,
+                              draft: dict[str, Any], source: str) -> None:
+    client = context.application.bot_data.get("bitrix_client")
+    request_id = draft.get("lead_id") or draft.get("manager_request_id")
+    if not client or not request_id or draft.get("mode") == "manager":
+        return
+    store = context.application.bot_data["store"]
+    bitrix_lead_id = await store.bitrix_lead_id(int(request_id))
+    if not bitrix_lead_id:
+        return
+    try:
+        await client.update_lead_source(bitrix_lead_id, source)
+    except Exception as exc:
+        error_code = getattr(exc, "code", type(exc).__name__)
+        context.application.bot_data["logger"].warning(
+            "Bitrix source update failed local_request_id=%s error=%s",
+            request_id, error_code,
+        )
 
 
 def _after_source(draft: dict[str, Any]) -> dict[str, Any]:
@@ -756,6 +793,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         source = source_values.get(text)
         if source:
             await context.application.bot_data["store"].set_user_source(user.id, source)
+            await _sync_bitrix_source(context, draft, source)
             context.user_data["guided"] = _after_source(draft)
             await message.reply_text("Спасибо, учёл ваш ответ.",
                                      reply_markup=_keyboard(context, _main_keyboard(context)))
@@ -778,6 +816,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                                      reply_markup=_keyboard(context, [["Пропустить"]]))
             return
         await context.application.bot_data["store"].set_user_source(user.id, text)
+        await _sync_bitrix_source(context, draft, text)
         context.user_data["guided"] = _after_source(draft)
         await message.reply_text("Спасибо, учёл ваш ответ.",
                                  reply_markup=_keyboard(context, _main_keyboard(context)))

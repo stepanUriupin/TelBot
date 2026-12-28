@@ -146,6 +146,7 @@ class Store:
                 accepted_by INTEGER,
                 accepted_at TEXT,
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                bitrix_lead_id INTEGER,
                 FOREIGN KEY(telegram_id) REFERENCES users(telegram_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS unmatched_questions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -184,6 +185,8 @@ class Store:
             if "attachments_json" not in pending_columns:
                 db.execute("""ALTER TABLE pending_questions ADD COLUMN attachments_json
                     TEXT NOT NULL DEFAULT '[]'""")
+            if "bitrix_lead_id" not in pending_columns:
+                db.execute("ALTER TABLE pending_questions ADD COLUMN bitrix_lead_id INTEGER")
 
             columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
             if "source" not in columns:
@@ -564,6 +567,29 @@ class Store:
                 self.create_lead_sync, user, phone, card, attachments
             )
 
+    def bitrix_lead_id_sync(self, request_id: int) -> int | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT bitrix_lead_id FROM pending_questions WHERE id=?", (request_id,)
+            ).fetchone()
+            return int(row["bitrix_lead_id"]) if row and row["bitrix_lead_id"] else None
+
+    async def bitrix_lead_id(self, request_id: int) -> int | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.bitrix_lead_id_sync, request_id)
+
+    def save_bitrix_lead_id_sync(self, request_id: int, bitrix_lead_id: int) -> None:
+        with closing(self.connect()) as db:
+            db.execute("UPDATE pending_questions SET bitrix_lead_id=? WHERE id=?",
+                       (bitrix_lead_id, request_id))
+            db.commit()
+
+    async def save_bitrix_lead_id(self, request_id: int, bitrix_lead_id: int) -> None:
+        async with self.lock:
+            await asyncio.to_thread(
+                self.save_bitrix_lead_id_sync, request_id, bitrix_lead_id
+            )
+
     def pending_questions_sync(self) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id, telegram_id,
@@ -672,6 +698,17 @@ class Store:
     async def user_source_was_asked(self, user_id: int) -> bool:
         async with self.lock:
             return await asyncio.to_thread(self.user_source_was_asked_sync, user_id)
+
+    def user_source_sync(self, user_id: int) -> str | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT source FROM users WHERE telegram_id=?", (user_id,)
+            ).fetchone()
+            return str(row["source"]) if row and row["source"] else None
+
+    async def user_source(self, user_id: int) -> str | None:
+        async with self.lock:
+            return await asyncio.to_thread(self.user_source_sync, user_id)
 
     def close_accepted_question_sync(self, question_id: int, manager_id: int) -> bool:
         with closing(self.connect()) as db:
@@ -902,7 +939,12 @@ def main() -> None:
         raise SystemExit("Set BOT_TOKEN in .env (see .env.example).")
     manager_map = parse_manager_map(os.getenv("MANAGER_CHAT_IDS", "{}"))
     logger = make_logger()
+    from bitrix_client import BitrixClient
     from llm_fallback import load_llm_config, load_knowledge
+    try:
+        bitrix_client = BitrixClient.from_env()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     llm_config = load_llm_config()
     knowledge = load_knowledge()
     if not manager_map:
@@ -912,8 +954,13 @@ def main() -> None:
     app.bot_data.update(store=Store(), logger=logger, faq=read_faq(), dialog=read_dialog(),
                         manager_map=manager_map, messages=read_messages(),
                         company=read_company(),
+                        bitrix_client=bitrix_client,
                         llm_config=llm_config, knowledge=knowledge,
                         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip())
+    if bitrix_client:
+        logger.info("Bitrix24 lead sync enabled")
+    else:
+        logger.info("Bitrix24 lead sync disabled; BITRIX_WEBHOOK_URL is not configured")
     if llm_config["enabled"] and not app.bot_data["openai_api_key"]:
         logger.warning("LLM fallback enabled but OPENAI_API_KEY is not configured")
     elif llm_config["enabled"]:
