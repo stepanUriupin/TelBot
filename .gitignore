@@ -7,3 +7,4 @@ data/data_export.json
 data/*.json.tmp
 logs/*.log
 logs/*.log.*
+logs/unmatched_questions.jsonl*

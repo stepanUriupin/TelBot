@@ -1,7 +1,11 @@
 [
   {
-    "question": "",
-    "answer": "",
-    "synonyms": []
+    "category": "delivery",
+    "question": "Вопрос клиента",
+    "answer": "Текст ответа на вопрос",
+    "synonyms": [
+      "стоимость доставки",
+      "тариф перевозки"
+    ]
   }
 ]
